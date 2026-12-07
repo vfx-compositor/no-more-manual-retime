@@ -1,6 +1,6 @@
 # No More Manual Retime
 
-**English** · [한국어](README.ko.md) · [Introduction page](https://vfx-compositor.github.io/no-more-manual-retime/) · [Nukepedia](https://www.nukepedia.com/tools/python/misc/no-more-manual-retime-auto-retime-matching/)
+**English** | [한국어](README.ko.md) | [Introduction page](https://vfx-compositor.github.io/no-more-manual-retime/) | [Nukepedia](https://www.nukepedia.com/tools/python/misc/no-more-manual-retime-auto-retime-matching/)
 
 No More Manual Retime matches an editorial retime to its plate inside Nuke. Give it the offline edit movie and the original camera plate. It finds which plate frame every edit frame uses, then builds a TimeWarp, the matching reframe, and a QC node set for you.
 
@@ -21,8 +21,37 @@ The result is one TimeWarp node. A change that speed cannot explain, such as a c
 
 All you need is the single file `no_more_manual_retime.py`.
 
-- **Releases:** the latest `no_more_manual_retime_v1.1.0.zip` from the [Releases page](../../releases) (the tool file, README, license).
+- **Releases:** the latest `no_more_manual_retime_v1.2.0.zip` from the [Releases page](../../releases) (the tool file, README, license).
 - **Single file:** `no_more_manual_retime.py` in this repository. Use the **Raw** view to copy it.
+
+## What's new in 1.2.0
+
+**Rotation matching**
+
+NMMR can now estimate rotation added to a single-shot edit and reconstruct it alongside the retime and reframe. The Rotation option has three modes:
+
+- **Off** is the default and keeps rotation analysis disabled.
+- **Auto** starts with the ordinary match and attempts rotation analysis when the evidence calls for it.
+- **On** attempts rotation analysis for the shot. It does not force an unreliable rotation onto the result.
+
+When a rotation is accepted and reframe nodes are created, a separate rotation Transform appears below the position and scale Transform. Constant angles and changing angles are supported. A rotation warning means that the evidence or output needs review. It is not a guarantee that every frame is correct. Check the indicated frames against the edit.
+
+**Measured coverage**
+
+In a CPU replay benchmark using seven plates filmed by the author and 13 rotation conditions per plate, rotation was attached in 91 of 91 cases. The maximum angle error in every case was within 1 degree. Exact frame correspondence rose from about 54% with 1.1.0 to about 99% with 1.2.0 across 2,730 edit frames. These are frame-matching measurements on that test set rather than final rendered-pixel accuracy. Matching results for the tested edits without rotation stayed the same as 1.1.0.
+
+**Cost and limits**
+
+Allow about 4–5 times as long with rotation analysis enabled. In a separate serial CPU replay over 14 inputs, median runtime was about 3.7 times as long for Auto and 4.7 times for On compared with Off. The cost varies by clip and can be higher. Camera shake and heavily degraded edits remain difficult. Very small rotations on a nearly still plate can be missed. Review the result rather than treating an attached Transform as proof of a correct match.
+
+**Other improvements**
+
+- Improved rotation tracking through zero degrees in the tested crossing case. This does not remove the near-still small-angle limitation.
+- Reanalysis was about 8–20% faster in three measured GUI cases by rendering fewer thumbnails. Those measurements used Rotation Off and three-run medians with QC review creation switched off before reanalysis. The speedup depends on cache availability and the shot.
+- Thumbnail generation now renders missing ranges instead of repeating the whole range. Invalid preview frames are retried once and remaining failures are reported.
+- Optimized rank calculation for single-row and no-tie inputs without changing the tie-ranking rule.
+
+The 1.2.0 GUI checks were run on macOS with Nuke 16.1v3. Windows and Linux branches were simulated on the Mac. This is not validation on those operating systems.
 
 ## What's new in 1.1.0
 
@@ -133,7 +162,7 @@ If your offline carries a source-timecode burn-in, **Calibrate TC…** reads it 
 
 ## Limitations
 
-- Rotation is not detected. Exclude rotating sections or pin them.
+- Rotation analysis is optional and off by default. Camera shake, heavily degraded edits and very small rotations on nearly still plates remain weak cases.
 - Scale outside 0.8 to 1.6× is not searched.
 - Retimes are whole plate frames, except in interpolated slow stretches, where the TimeWarp carries a fractional lookup. The default output renders the lower of the two plate frames.
 - Slow motion made by interpolation (such as Kronos) is still weak, especially when combined with a zoom.
@@ -141,9 +170,9 @@ If your offline carries a source-timecode burn-in, **Calibrate TC…** reads it 
 - In OCIO or ACES projects, set the colorspace on both edit and plate Reads. Left at default, the tool can stop or image-only accuracy can drop. Set it on untagged ProRes edits too.
 - The plate TC (MP) label is drawn only in the QC branch. The TimeWarp output carries no burn-in.
 - Frames cut out inside a shot are not followed; they get a warning. Jumps of two or three frames get no warning, and on real footage 4- and 8-frame jumps went unflagged without readable timecode.
-- Verified on macOS with Nuke 16.1. On macOS Nuke 15.1v8 the window opens, a single run completes and the QC render works (2026-11-10). Windows and Linux are not yet verified in a real Nuke session.
+- Version 1.2.0 GUI checks ran on macOS with Nuke 16.1v3. Nuke 15.1v8 was checked for an earlier release and has not been rerun for 1.2.0. Windows and Linux remain unverified on their actual operating systems.
 
-## Accuracy
+## Earlier accuracy benchmark through 1.1.0
 
 Measured on 144 edit conditions from 16 shots not used in development (12,504 frames per mode, matching results identical to versions 1.0.1, 1.0.2 and 1.1.0). The numbers come from real Nuke thumbnail caches replayed on CPU, not GUI renders. The burn-in timecode was generated for the test, not read from real footage. Failures are included. Low-motion and dark shots are the weakest.
 

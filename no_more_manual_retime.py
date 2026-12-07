@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-# No More Manual Retime 1.1.0
+# No More Manual Retime 1.2.0
 # Copyright (c) 2026 Jumin Park. MIT License, see LICENSE.
 # https://github.com/vfx-compositor/no-more-manual-retime
 # Usage: paste this file into the Nuke Script Editor and run it,
@@ -677,6 +677,12 @@ _UI_TEXT_EN.update({
     '2차 QC 검사 (Beta)': 'Secondary QC check (Beta)',
     '리프레임 출력 (Beta)': 'Reframe output (Beta)',
     'QC 위치 정밀화 (고해상도)': 'Refine QC alignment (high resolution)',
+    '회전': 'Rotation',
+    '끔': 'Off',
+    '자동': 'Auto',
+    '있음': 'On',
+    '기본 끔. 플레이트를 돌려 쓴 싱글샷용입니다. 각도와 확대가 키프레임으로 변해도 됩니다.\n자동: 회전 없이 먼저 풀고 회전이 의심될 때만 추적합니다.\n있음: 회전이 있다고 보고 항상 추적합니다.\n찾은 회전은 QC·리프레임 Transform 바로 뒤의 회전 Transform 에 rotate 키로 들어갑니다.\n회전이 있는 샷은 시간이 약 4~5배 걸립니다. 분할합성 모드와 수동 PLATE 영역에서는 쓰지 않습니다.':
+        'Off by default. For single shots that use the plate turned. The angle and the zoom may be keyframed.\nAuto: solve without rotation first and track only when a rotation is suspected.\nOn: assume the edit is rotated and always track.\nA found rotation goes into the rotate keys of a rotation Transform right after the QC and reframe Transform.\nA rotated shot takes about 4 to 5 times as long. Not used with split-composite mode or a manual PLATE region.',
     'TimeWarp (정수 프레임)': 'TimeWarp (integer frames)',
     '프레임 블렌드': 'Frame blend',
     'Kronos (사용 불가)': 'Kronos (unavailable)',
@@ -987,6 +993,9 @@ def batch_display_status(status):
         return 'Skipped'
     if text.startswith('완료'):
         text = 'Complete' + text[len('완료'):]
+        # the rotation warnings (KR_WARN_*) first: the replacements below would cut into their wording
+        text = re.sub(r'회전 (?:구제 경로|\+ 컷 의심|확인 중 오류|시간 상한|\+ 보간 슬로우|미확인 프레임)\([^()]*\)',
+                      lambda match: _report_detail_text(match.group(0)), text)
         for ko, en in (('일치도 ', 'Similarity '), ('신뢰도 낮음(', 'Low confidence ('),
                        ('TC 불일치 ', 'TC mismatch '), ('분절컷 의심 EDIT ', 'Possible cut EDIT '),
                        ('Beta 출력 보류', 'Beta output held'), ('Beta 출력 검토 필요', 'Beta output needs review'),
@@ -1387,8 +1396,8 @@ def _console(text):
         print('[No More Manual Retime] ' + str(text))
 
 
-NMMR_VERSION = '1.1.0'
-NMMR_RELEASE_VERSION = '1.1.0'
+NMMR_VERSION = '1.2.0'
+NMMR_RELEASE_VERSION = '1.2.0'
 NMMR_DISPLAY_VERSION = NMMR_RELEASE_VERSION
 
 NODE_PREFIX = 'NMMR_'
@@ -1692,11 +1701,36 @@ def rank_rows(X):
     if N < 2:
         out = np.zeros((F, N), np.float32)
         return out[0] if single else out
+    if F == 1:
+        # A single row needs no broadcast gather/scatter coordinates. Preserve the
+        # same argsort and integer tie endpoints, including the old NaN ordering.
+        order = np.argsort(X[0])
+        values = X[0, order]
+        idx = np.arange(N)
+        newg = np.ones(N, bool)
+        newg[1:] = values[1:] != values[:-1]
+        if newg.all():
+            endpoints = idx + idx
+        else:
+            start = np.maximum.accumulate(np.where(newg, idx, 0))
+            endf = np.ones(N, bool)
+            endf[:-1] = newg[1:]
+            end = np.minimum.accumulate(np.where(endf, idx, N - 1)[::-1])[::-1]
+            endpoints = start + end
+        out = np.empty(N, np.float32)
+        out[order] = (endpoints * (1.0 / (N - 1)) - 1.0).astype(np.float32)
+        return out if single else out[None]
     order = np.argsort(X, axis=1)
     S = np.take_along_axis(X, order, 1)
     idx = np.broadcast_to(np.arange(N), (F, N))
     newg = np.ones((F, N), bool)
     newg[:, 1:] = S[:, 1:] != S[:, :-1]
+    if newg.all():
+        # With no ties the two group endpoints are the same integer index.
+        r = ((idx + idx) * (1.0 / (N - 1)) - 1.0).astype(np.float32)
+        out = np.empty((F, N), np.float32)
+        np.put_along_axis(out, order, r, 1)
+        return out
     start = np.maximum.accumulate(np.where(newg, idx, 0), axis=1)
     endf = np.ones((F, N), bool)
     endf[:, :-1] = newg[:, 1:]
@@ -1896,9 +1930,15 @@ def uncrop_result(res, bb, aspect, full_shape):
 
     def conv(o):
         o = dict(o)
+        # A detected rotation was measured about the centre c of the active area: e = R (wb (s p + t)) + c.
+        # About the edit centre the same map is e = R (wb s p + wb t + R^-1 c), so the offset goes in rotated back.
+        ox, oy = cx, cy
+        if o.get('rot') is not None and np.any(o['rot']):
+            a = np.radians(o['rot'])
+            ox, oy = cx * np.cos(a) - cy * np.sin(a), cx * np.sin(a) + cy * np.cos(a)
         o['s'] = wb * np.asarray(o['s']) if np.ndim(o['s']) else wb * float(o['s'])
-        o['tx'] = wb * np.asarray(o['tx']) + cx if np.ndim(o['tx']) else wb * float(o['tx']) + cx
-        o['ty'] = wb * np.asarray(o['ty']) + cy if np.ndim(o['ty']) else wb * float(o['ty']) + cy
+        o['tx'] = wb * np.asarray(o['tx']) + ox if np.ndim(o['tx']) else wb * float(o['tx']) + ox
+        o['ty'] = wb * np.asarray(o['ty']) + oy if np.ndim(o['ty']) else wb * float(o['ty']) + oy
         return o
     opt = conv(res['optical'])
     opt.pop('note', None)  # even if identity (uncorrected), it is shrink + shift in full coordinates
@@ -2378,6 +2418,2527 @@ def optical_identity_fullrate(E_lum, E_mask, P_lum, P_valid, opt, log=print, win
     return opt
 
 
+# Keyframed edit rotation (Beta)
+# The edit may use the plate turned in-plane, with the angle (and the zoom that hides the corners) keyed over
+# the shot. Convention, the same as the Nuke Transform `rotate` knob: counter-clockwise positive on screen
+# about the edit frame centre, applied after scale / translate / flop
+# edit = R(angle_t) * (s_t * flop(plate) + t_t) positions in edit-width units about the centre
+# The solver never sees the rotation. The flow (keyrot_run)
+# 1. the solve without rotation always runs first; in 'auto' a cheap check of a few frame pairs of that
+# result ends the work unless a frame that fits well is turned (keyrot_precheck)
+# 2. start states (light fit from the unrotated result, else a whole-circle search; either one walked to the
+# plate frame that fits best, kr_seed_climb) are propagated frame by frame: plate frame, angle, scale and
+# shift per edit frame
+# 3. the angle becomes the smallest key model that explains it, the scale stays static unless it really moves
+# 4. every edit frame is resampled to ONE static optical (rotation and zoom undone) and the unchanged solve
+# runs on that normalised edit: path, holds, sub-frame lookup and warnings are the solver's own
+# 5. angle, scale and shift are measured again at the plate frames the solver found; a second solve runs only
+# when they moved
+# 6. single frames outside the solver's holds / slow segments may move to the path's own smooth time path
+# where that explains the frames as well (kr_choose_path); the own path alone is used only when the
+# solver could not solve the normalised edit, and that result is flagged for review
+# 7. the result with the per-frame transform attached replaces the unrotated one only when it explains the
+# frames at least as well under the same fixed per-frame transforms
+# 8. the transform that goes out is checked frame by frame against a fit of that frame at its final plate
+# frame (kr_guard_output): a frame the fit explains clearly better with another transform takes the fitted
+# one (and a rotation key of its own), and a frame nothing confirms is named in a warning.
+# Every step before this one may replace a measured value (outlier repair, key models, static scale and
+# anchor, values carried across frames that were not measured); none of them may do so unseen.
+# Angles are one continuous series (kr_unwrap): a fit finds an angle only up to whole turns, and the outlier
+# repair, the key models and the keys Nuke interpolates between read the series as plain numbers. Whether a
+# frame is turned at all is asked on the circle (kr_wrap).
+# Edit frames the user excluded (KeyrotCtx.skip) are no evidence anywhere in this flow: they are never scored
+# or fitted, a track bridges them, and their transform is carried over from the frames around them (kr_fill).
+# How well a fit must score is asked of the media, not of a fixed number: baked-in text, another look or
+# compression put a ceiling on the score of the right frame (0.7, 0.6), and the numbers below were found on
+# clean media (0.95 and more). kr_media_level measures what the frames reach under the unrotated result
+# kr_fits_well and kr_floor turn the fixed numbers into "as well as this media allows"; on clean media they
+# are the fixed numbers.
+# A lower bar lets in fits that are wrong in another way than by the media: a plate that is another take, a zoom
+# the unrotated solve could not reach, a picture change that is not a transform. Their tracks explain the frames
+# "as well as the media allows" too, and gain over no rotation. So a rotation read from a track under
+# KR_STRONG_NCC is asked of the parts of the frame as well (kr_parts_differ): a rotation of the whole frame is
+# the same angle in every part of it, a fit that follows something else is not. The smallest gain 'auto' takes
+# from such a track is the larger one (KR_GAIN_MID): what is left after that check are curves of a degree or
+# two, on which another take and a slow rotation on media with a low ceiling look alike.
+ROT_COARSE_STEP = 6.0  # degrees between coarse candidates (the whole circle is searched)
+ROT_SCALE_MIN, ROT_SCALE_MAX, ROT_SCALE_STEPS = 0.50, 2.50, 17  # a rotated fill needs more zoom than a reposition
+ROT_DISK = 0.48  # radius of the centre disk scored at every angle (relative to the short side)
+ROT_DISK_MIN = 0.4  # share of that radius the disk must keep when bars around the picture shrink it
+KR_MIN_DEG = 0.3  # a curve that never leaves +-KR_MIN_DEG is "no rotation"
+KR_MIN_NCC = 0.70  # a track must explain the frames this well, or as well as its media allows (kr_fits_well)
+KR_GAIN_HI = 0.03  # 'auto': NCC gain over the unrotated explanation that is evidence on its own
+KR_GAIN_LO = 0.004  # 'auto': smallest gain accepted together with a strong, structured track
+KR_GAIN_MID = 0.012  # 'auto': gain accepted from a strong track on the turned frames alone, however few they are
+KR_GAIN_FRAMES = 3  # ... the gain is measured on the frames turned by a degree or more when there are this many
+KR_STRONG_NCC = 0.90  # ... the track explains the frames this well
+KR_STRONG_SHARE = 0.2  # ... and this share of the frames is turned by KR_MIN_DEG or more
+KR_PART_FRAMES = 24  # turned frames on which the parts of the frame are asked for their own angle (kr_parts_differ)
+KR_PART_HITS = 3  # minimum valid frames for a persistent single-cut disagreement warning
+KR_PART_SHARE = 1.0 / 3  # 'auto': the parts may differ by this share of the largest angle of the curve ...
+KR_PART_DEG = (0.75, 1.0)  # ... and by this many degrees at most ('auto'); 'on': by this many degrees
+KR_PART_FAR = 1.25  # parts further apart than this see no rotation of the whole frame (either mode, kr_rotation_zone)
+KR_PATH_MARGIN = 0.0002  # mean fixed-transform NCC the unrotated path needs over the rotated one to win
+KR_PRE_FRAMES = 12  # edit frames of the cheap no-rotation check
+KR_PRE_DEG = 0.5  # ... KR_PRE_HITS of them turned by this angle or more
+KR_PRE_NCC = 0.80  # ... while fitting well at the unrotated result's plate frame suggest a rotation: at least this
+                          # NCC, or as well as the checked frames of this media fit at all (kr_fits_well)
+KR_PRE_HITS = 2
+KR_PRE_TOP = 3  # the level the checked frames reach is the score of the KR_PRE_TOP-th best of them
+KR_PRE_PROBE = 3  # ... frames searched over the whole circle when the frames that fit badly suggest the unrotated result is lost
+KR_PRE_BAD_SHARE = 0.5  # ... which is when frames under the floor of the media (lost, not merely off) make up this share of the checked frames ...
+KR_PRE_RUN = 3  # ... or this many checked frames in a row (a rotation that starts late)
+KR_SEED_LOCAL_OK = 0.975  # a seed fitted from the unrotated result at or above this NCC skips the whole-circle search
+KR_SEED_PREFER = 0.02  # NCC a whole-circle seed needs over the seed fitted from the unrotated result
+KR_SEED_OK = 0.60  # the floor: under this NCC no fit explains a frame (tracks start only from seeds at or above it) ...
+KR_FLOOR_MIN = 0.45  # ... on media that cannot get clear of it the floor follows the media down (kr_floor), this far at most
+KR_CLIMB_GAIN = 0.001  # NCC a neighbouring plate frame must gain for a start state to move there (kr_seed_climb)
+KR_SEED_SPAN = 35  # edit frames per start state ('auto'); 'on' uses KR_SEED_SPAN_ON
+KR_SEED_SPAN_ON = 20
+KR_COVER_MIN = 0.6  # share of the edit samples that must land inside the plate
+KR_COVER_PEN = 0.5  # NCC taken off per share of samples outside the plate
+KR_WIN_FIRST, KR_WIN = 16, 5  # plate frames searched around the prediction (first step / later steps)
+KR_TRACK_TOP = 3  # plate candidates fitted per step
+KR_LOST_DROP = 0.12  # NCC drop against the running level that triggers a search over every plate frame
+KR_SHIFT_SLEW = 0.1 / 128  # edit widths the plate anchor may move per edit frame while tracking
+KR_PRED_DAMP = 0.5  # share of the last parameter change carried into the prediction
+KR_AGREE_DEG, KR_AGREE_FRAMES = 1.5, 2
+KR_ANG_MED, KR_ANG_P90 = 0.15, 0.45  # degrees: residuals a key model may leave
+KR_ANG_STEP = 1.5  # degrees a value may leave the line through its neighbours (outlier repair); a value the
+                          # repair kept is real, so a key model may not leave it by more than this either
+KR_OPT_TOL = (0.002, 0.15 / 128, 0.15 / 128)  # s (ratio), tx, ty (edit widths): median residual of a key model
+KR_REFINE_DEG = 0.5  # curve change (degrees) at the solved path that triggers a second solve
+KR_REFINE_PX = 0.4 / 128  # shift change (edit widths) that triggers a second solve
+KR_REFINE_S = 0.005  # relative scale change that triggers a second solve
+KR_REFINE_NCC = 0.01  # NCC the per-frame fit gains over the solved optical that triggers one
+KR_DP_VMAX, KR_DP_ACC = 16, 0.004  # own time path: speed limit, cost of one frame of speed change
+KR_DP_PAD = 24  # own time path: plate frames looked at on either side of the solved path
+KR_FRAME_MARGIN = 0.003  # NCC (summed over a run of frames) within which two paths explain the frames equally well
+KR_MOVE_MARGIN = 0.006  # NCC a single frame must gain to move to another path on its score alone
+KR_SMOOTH_CTX, KR_SMOOTH_GAIN = 4, 0.25  # kr_roughness: frames of context either side; plate frames a move must smooth by
+KR_STATIC_S = 0.004  # a scale series within this ratio of its median (90 % of the frames) is a static scale
+KR_STATIC_PX = 0.3 / 128  # a measured shift series within this of its median is a static reposition
+KR_ENGINE_FAIL = 0.05  # the solve of the normalised edit explains the frames this much worse than the track: failed
+KR_RESCUE_GAIN = 0.01  # 'auto': NCC the rescue path must gain over the unrotated path
+KR_REGION_MIN = 0.12  # smallest common area (share of the frame) a normalised edit may keep
+KR_BURN_RETRACK = 0.01  # confirmed burn-in area (share of the frame) from which a failed track is run again without it
+KR_STEP0 = (0.5, 0.004, 0.5 / 128, 0.5 / 128)  # kr_fit_pair steps (angle, s, tx, ty): first / wide / smallest.
+KR_STEP_BIG = (1.5, 0.02, 2.0 / 128, 2.0 / 128)  # Plain tuples: nothing here may need numpy while the file loads
+KR_STEP_MIN = (0.05, 0.0005, 0.06 / 128, 0.06 / 128)  # (the engine must load without it to offer the install).
+KR_FLAT_BAR = 0.012  # a band at the top / bottom edge is a flat bar when its rows vary less than this (display values) across the row and over time
+KR_CUT_JUMP = 4.0  # plate frames a track path may jump beyond its median speed at the frame of a suspected cut
+KR_SOLVE_SECS = (30.0, 6.0)  # a solve of the normalised edit may take this long: seconds at least, times the unrotated run
+KR_TOTAL_SECS = 600.0  # one plate's whole rotation search, after the unrotated result exists
+_KR_POLL = [None]  # kr_deadline's poll while a solve of the normalised edit runs (read by refine_track_cost)
+KR_WARN_RESCUE = '회전 구제 경로(정규화 풀이 실패 — 홀드·보간 슬로우 미검출, 경로 확인 필요)'
+KR_WARN_CUT = '회전 + 컷 의심(회전을 되돌린 풀이 실패 — 회전 없는 결과, 확인 필요)'
+KR_WARN_ERROR = '회전 확인 중 오류(회전 없는 결과 사용 — 확인 필요)'
+KR_WARN_BUDGET = '회전 시간 상한(일부 후보 미확인 — 결과 확인 필요)'
+KR_WARN_SLOW = '회전 + 보간 슬로우(회전을 되돌린 그림에서 잰 서브프레임 lookup — 결과 확인 필요)'
+KR_WARN_WEAK_PARTS = '회전 근거 약함(화면 부분마다 잰 각도가 조금 다름 — 회전은 붙임, 확인 필요)'
+KR_WARN_WEAK_UNASKED = '회전 근거 약함(화면 부분별 각도를 잴 수 없음 — 회전은 붙임, 확인 필요)'
+KR_WARN_WEAK_GAIN = '회전 근거 약함(회전으로 나아지는 정도가 작음 — 회전은 붙임, 확인 필요)'
+KR_WARN_APART = '회전 의심(화면 부분마다 각도가 다름 — 회전 없는 결과, 확인 필요)'
+KR_WARN_HINT = '회전 의심(근거 부족 — 회전 없는 결과, 회전이 맞다면 있음으로 다시 실행)'
+KR_WARN_DROPPED = '회전 의심(회전을 넣은 풀이가 회전 없는 결과보다 못함 — 회전 없는 결과, 확인 필요)'
+KR_WARN_FRAMES = '회전 미확인 프레임(편집본 %s번째 프레임 — 그 프레임에서 잰 값과 출력이 다르거나 잴 수 없음, 확인 필요)'
+KR_GUARD_DEG = 0.5  # output check: degrees the angle that goes out may differ from the one fitted at the frame
+KR_GUARD_S = 0.006  # ... relative scale
+KR_GUARD_PX = 0.5 / 128  # ... shift (edit widths)
+KR_GUARD_GAIN = 0.003  # ... NCC the fitted transform must gain over the one that goes out to count as different
+KR_GUARD_WIN = 2  # ... plate frames either side asked whether the frame is off in time instead
+KR_KEY_MODELS = [(1, 'linear'), (2, 'linear'), (3, 'linear'), (3, 'cubic'), (4, 'linear'), (4, 'cubic'),
+                 (5, 'linear'), (5, 'cubic'), (6, 'linear'), (6, 'cubic')]
+
+
+def rotation_mode(value):
+    """Rotation (Beta) setting -> 'off' / 'auto' / 'on'. A bool from an older settings file reads as 'auto';
+    text is read without regard to case, and anything else is 'off'."""
+    if isinstance(value, str):
+        value = value.strip().lower()
+        return value if value in ('auto', 'on') else 'off'
+    return 'auto' if value is True else 'off'
+
+
+def rotate_thumbs(imgs, deg):
+    """Rotate (..., H, W) images about the frame centre by `deg` (counter-clockwise positive on screen,
+    square pixels). Returns (rotated float32, valid bool HxW); pixels without a source are 0."""
+    imgs = np.asarray(imgs, np.float32)
+    H, W = imgs.shape[-2:]
+    a = math.radians(float(deg))
+    c, s = math.cos(a), math.sin(a)
+    px, py = np.meshgrid(np.arange(W) - (W - 1) * 0.5, np.arange(H) - (H - 1) * 0.5)
+    xq = (c * px - s * py + (W - 1) * 0.5).astype(np.float32)
+    yq = (s * px + c * py + (H - 1) * 0.5).astype(np.float32)
+    out, valid = bilinear(imgs, xq, yq)
+    return np.where(valid, out, 0.0).astype(np.float32), valid
+
+
+def _rot_disk(H, W, bars=None):
+    """Centre disk: covered at every angle, so all angles are scored on the same kind of area.
+    bars (HxW bool): bars around the picture (kr_bar_mask). They turn with the frame in the whole-circle search
+    and are not picture whatever their level, so the disk stays inside them; a disk left with less than
+    ROT_DISK_MIN of its radius is not shrunk (too little picture to search on)."""
+    yy, xx = np.mgrid[0:H, 0:W]
+    r2 = (xx - (W - 1) / 2.0) ** 2 + (yy - (H - 1) / 2.0) ** 2
+    rad = ROT_DISK * min(H, W)
+    if bars is not None and bars.any():
+        inside = math.sqrt(float(r2[bars].min())) - 1.0
+        if inside >= ROT_DISK_MIN * rad:
+            rad = min(rad, inside)
+    return r2 <= rad ** 2
+
+
+def kr_wrap(deg):
+    """Degrees folded into [-180, 180): how far an angle, or the difference of two, is from 0 on the circle."""
+    return (np.asarray(deg, float) + 180.0) % 360.0 - 180.0
+
+
+def kr_unwrap(a):
+    """Angles as one continuous series: the first folded into [-180, 180), every later one moved by whole turns
+    next to the one before it (170 -> 190, not 170 -> -170). A change of 180 degrees or more between two frames
+    cannot be told from the shorter way round."""
+    out = kr_wrap(a)
+    for t in range(1, len(out)):
+        out[t] += 360.0 * round((out[t - 1] - out[t]) / 360.0)
+    return out
+
+
+def kr_fill(y, use):
+    """The values of the frames in `use` (bool) carried to every other frame: straight between them, held before
+    the first and after the last."""
+    x = np.arange(len(y))
+    return np.interp(x, x[use], np.asarray(y, float)[use])
+
+
+class KeyrotFrame(object):
+    """One edit frame prepared for scoring: pixel positions about the centre and their centred ranks.
+    exclude (HxW bool): pixels left out (upright burn-ins and overlays, static edges)."""
+
+    def __init__(self, img, sub=2, exclude=None, rim=2):
+        H, W = img.shape
+        mask = np.zeros((H, W), bool)
+        mask[rim:H - rim, rim:W - rim] = True
+        yy, xx = np.mgrid[0:H, 0:W]
+        if sub == 2:
+            mask &= ((xx + yy) % 2 == 0)
+        elif sub == 4:
+            mask &= (xx % 2 == 0) & (yy % 2 == 0)
+        # pixels without picture (black corners of an un-zoomed rotation, bars) have no plate counterpart
+        empty = blur121((np.asarray(img, np.float32) <= 1e-5).astype(np.float32)) > 0
+        if exclude is not None:
+            empty = empty | exclude
+        if (mask & ~empty).sum() >= 0.3 * mask.sum():
+            mask &= ~empty
+        ys, xs = np.nonzero(mask)
+        self.qx = (xs - (W - 1) * 0.5).astype(np.float64)
+        self.qy = (ys - (H - 1) * 0.5).astype(np.float64)
+        self.We = float(W)
+        self.vals = np.asarray(img, np.float32)[ys, xs]
+        r = rank_rows(self.vals)
+        self.er = r - r.mean()
+        self.en = math.sqrt(float((self.er * self.er).sum())) + 1e-9
+        self._rank_masks = {}
+
+    def masked_rank(self, valid):
+        """Reuse the edit ranks for identical coverage while candidate plate pixels keep changing."""
+        key = valid.tobytes()
+        got = self._rank_masks.get(key)
+        if got is None:
+            x = rank_rows(self.vals[valid])
+            x -= x.mean()
+            got = (x, (x * x).sum())
+            if len(self._rank_masks) >= 64:
+                self._rank_masks.clear()
+            self._rank_masks[key] = got
+        return got
+
+
+def _kr_plate_xy(fr, prm, fl, Hp, Wp):
+    """Plate pixel positions of the edit frame's samples for K parameter rows (angle deg, s, tx, ty)."""
+    a = np.radians(prm[:, 0:1])
+    c, sn = np.cos(a), np.sin(a)
+    uc = (c * fr.qx - sn * fr.qy) / fr.We  # edit pixel -> de-rotated edit position
+    vc = (sn * fr.qx + c * fr.qy) / fr.We
+    pu = (uc - prm[:, 2:3]) / prm[:, 1:2]
+    pv = (vc - prm[:, 3:4]) / prm[:, 1:2]
+    if fl:
+        pu = -pu
+    return ((pu + 0.5) * Wp - 0.5).astype(np.float32), ((pv + Hp / (2.0 * Wp)) * Wp - 0.5).astype(np.float32)
+
+
+def kr_pair_score(fr, Pb, prm, fl):
+    """Rank NCC of one edit frame against one plate image for K parameter rows. -> (K,)"""
+    prm = np.atleast_2d(np.asarray(prm, np.float64))
+    xp, yp = _kr_plate_xy(fr, prm, fl, Pb.shape[0], Pb.shape[1])
+    Wd, valid = bilinear(Pb, xp, yp)
+    out = np.full(len(prm), -1.0)
+    allv = valid.all(1)
+    if allv.any():
+        b = rank_rows(Wd[allv])
+        b -= b.mean(1, keepdims=True)
+        out[allv] = (b * fr.er).sum(1) / (fr.en * np.sqrt((b * b).sum(1)) + 1e-9)
+    for k in np.where(~allv)[0]:
+        v = valid[k]
+        cover = v.sum() / float(len(v))
+        if cover < KR_COVER_MIN:
+            continue
+        x, xx = fr.masked_rank(v)
+        y = rank_rows(Wd[k][v])
+        y -= y.mean()
+        out[k] = float((x * y).sum() / (math.sqrt(float(xx * (y * y).sum())) + 1e-9)) \
+            - KR_COVER_PEN * (1.0 - cover)
+    return out
+
+
+def kr_plate_scores(fr, Pstack, prm, fl):
+    """Rank NCC of one edit frame against K plate images under ONE parameter row. -> (K,)"""
+    prm = np.atleast_2d(np.asarray(prm, np.float64))
+    xp, yp = _kr_plate_xy(fr, prm, fl, Pstack.shape[-2], Pstack.shape[-1])
+    Wd, valid = bilinear(Pstack, xp[0], yp[0])
+    cover = valid.sum() / float(len(valid))
+    if cover < KR_COVER_MIN:
+        return np.full(len(Pstack), -1.0)
+    if valid.all():
+        x, xn = fr.er, fr.en
+    else:
+        x, xx = fr.masked_rank(valid)
+        xn = math.sqrt(float(xx)) + 1e-9
+        Wd = Wd[:, valid]
+    b = rank_rows(Wd)
+    b -= b.mean(1, keepdims=True)
+    return (b * x).sum(1) / (xn * np.sqrt((b * b).sum(1)) + 1e-9) - KR_COVER_PEN * (1.0 - cover)
+
+
+def kr_fit_pair(fr, Pb, p0, fl, steps=None, free=(1, 1, 1, 1), max_iter=48, lo=None, hi=None):
+    """Batched pattern search over the free parameters of one (edit frame, plate frame) pair.
+    -> (ncc, params[angle, s, tx, ty])"""
+    p = np.array(p0, np.float64)
+    st = np.array(KR_STEP0 if steps is None else steps, np.float64)
+    idx = [k for k in range(4) if free[k]]
+    cur = float(kr_pair_score(fr, Pb, p[None], fl)[0])
+    # Frame, plate, flop and scoring policy are fixed throughout this fit. Cache
+    # only byte-identical parameter rows; every original trial still participates
+    # in argmax, in its original order. The cache dies with this one fit.
+    scores = {p.tobytes(): cur}
+
+    def score_trials(trial):
+        keys = [row.tobytes() for row in trial]
+        pending, missing = set(), []
+        for j, key in enumerate(keys):
+            if key not in scores and key not in pending:
+                missing.append(j)
+                pending.add(key)
+        if missing:
+            values = kr_pair_score(fr, Pb, trial[missing], fl)
+            for j, value in zip(missing, values):
+                scores[keys[j]] = float(value)
+        return np.array([scores[key] for key in keys], np.float64)
+    for _ in range(max_iter):
+        trial = np.repeat(p[None], 2 * len(idx), 0)
+        for j, k in enumerate(idx):
+            trial[2 * j, k] += st[k]
+            trial[2 * j + 1, k] -= st[k]
+        trial[:, 1] = np.clip(trial[:, 1], 0.4, 3.0)
+        if lo is not None:
+            trial = np.clip(trial, lo, hi)
+        v = score_trials(trial)
+        j = int(np.argmax(v))
+        if v[j] > cur + 1e-6:
+            cur, p = float(v[j]), trial[j].copy()
+            k = idx[j // 2]  # a move that paid off may take a longer stride next
+            st[k] = min(st[k] * 1.5, 4.0 * KR_STEP0[k])
+        else:
+            if all(st[k] <= KR_STEP_MIN[k] for k in idx):
+                break
+            st = np.maximum(st * 0.5, KR_STEP_MIN)
+    return cur, p
+
+
+class KeyrotCtx(object):
+    """Per-plate caches of the rotation path: prepared edit frames (full and thinned), blurred plates, coarse
+    plates. poll() raises Cancelled when the caller's `cancelled` callback says so.
+    burn (HxW bool): where overlay_mask sees an overlay in the raw edit. A turning picture can look like one
+    around its centre, so the candidates only count once kr_confirm_burn has checked them against the track;
+    until then only `bars` is excluded.
+    bars (HxW bool): bars around the picture (kr_bar_mask). They are not picture whatever their level, so they
+    are left out from the first frame scored.
+    blind: the unrotated solve did not see those bars (kr_bars_unseen) and matched them as picture, so its
+    result is no reference where it fits badly (keyrot_precheck).
+    skip (n,) bool: edit frames the user excluded. `ok` is the rest, the frames that count: only those are
+    scored, fitted or weighed anywhere in the rotation path."""
+
+    def __init__(self, E, P, burn=None, cancelled=None, bars=None, blind=False, skip=None, budget=None):
+        self.E, self.P = E, P
+        self.blind = bool(blind)
+        self.ok = np.ones(len(E), bool) if skip is None else ~np.asarray(skip, bool)
+        self.n, self.np_ = len(E), len(P)
+        self.Pb = blur121(np.asarray(P, np.float32))
+        self.burn = burn if burn is not None and burn.any() else None
+        self.bars = bars if bars is not None and bars.any() else None
+        self.exclude = self.bars
+        self.soft = set()  # edit frames whose pin is a timecode reading (keyrot_run)
+        self.level, self.floor = None, KR_SEED_OK  # what a fit reaches on this media / explains nothing under (kr_media_level)
+        self._cancelled = cancelled
+        self._budget = budget
+        self._fr, self._frc = {}, {}
+        He, We = E.shape[1:]
+        d_s = down2(_rot_disk(He, We, self.bars).astype(np.float32)) > 0.99
+        self.d_a = down2(d_s.astype(np.float32)) > 0.99
+        self.stride = max(1, int(math.ceil(len(P) / 100.0)))
+        self.cand = np.arange(0, len(P), self.stride)
+        self._pr = None
+
+    def poll(self):
+        if self._cancelled is not None and self._cancelled():
+            raise Cancelled()
+        if self._budget is not None:
+            self._budget()
+
+    def set_exclude(self, mask):
+        if self.bars is not None:
+            mask = self.bars if mask is None else (mask | self.bars)
+        self.exclude = mask if mask is not None and mask.any() else None
+        self._fr, self._frc = {}, {}
+
+    def fr(self, t):
+        if t not in self._fr:
+            self._fr[t] = KeyrotFrame(self.E[t], 2, self.exclude)
+        return self._fr[t]
+
+    def frc(self, t):
+        if t not in self._frc:
+            self._frc[t] = KeyrotFrame(self.E[t], 4, self.exclude)
+        return self._frc[t]
+
+    def coarse_plates(self, idxs):
+        Pa = blur121(down2(blur121(down2(self.P[idxs]))))
+        return rank_rows(Pa.reshape(len(idxs), -1)).reshape(Pa.shape)
+
+
+def kr_bar_mask(shape, rows=(0, 0), box=None):
+    """Bars around the picture (HxW bool) or None: the top / bottom bands overlay_mask reports (`rows`, with its
+    one row of margin) and everything outside the active box (x0, y0, x1, y1; 0..1) of a boxed edit. Bars that
+    are not pure black (a lifted look, a grey matte) would otherwise be scored as picture."""
+    H, W = shape
+    out = np.zeros((H, W), bool)
+    top, bot = int(rows[0]), int(rows[1])
+    if top:
+        out[:min(H, top + 1)] = True
+    if bot:
+        out[max(0, H - bot - 1):] = True
+    if box is not None:
+        inside = np.zeros((H, W), bool)
+        inside[int(math.floor(box[1] * H)):int(math.ceil(box[3] * H)),
+               int(math.floor(box[0] * W)):int(math.ceil(box[2] * W))] = True
+        out |= ~inside
+    return out if out.any() and out.mean() < 0.7 else None
+
+
+def kr_flat_bar_rows(E_lum):
+    """(top, bottom) rows of flat bars at the picture edges that overlay_mask does not report. Its bar test needs
+    a row clearly darker than the middle rows, so a grey matte over dark footage (a lifted letterbox) passes
+    as picture. Here a row counts when it is uniform across and stays the same over time (a bar is not
+    picture whatever its level); rows are taken inwards from the edge, at most 15 % of the height each side,
+    and fewer than two rows are none. overlay_mask itself stays as it is: the option being off uses it."""
+    E, H, W = E_lum.shape
+    if E < 8:
+        return 0, 0
+    D = to_display(E_lum[np.linspace(0, E - 1, min(E, 32)).astype(int)])
+    across = np.median(D.std(axis=2), axis=0)  # (H,) spread along the row, median over time
+    over = np.median(D.std(axis=0), axis=1)  # (H,) spread over time, median along the row
+    flat = (across < KR_FLAT_BAR) & (over < KR_FLAT_BAR)
+    lim = int(round(H * 0.15))
+    top = bot = 0
+    while top < lim and flat[top]:
+        top += 1
+    while bot < lim and flat[H - 1 - bot]:
+        bot += 1
+    return (top if top >= 2 else 0), (bot if bot >= 2 else 0)
+
+
+def kr_bars_unseen(seen, flat):
+    """Whether the edit has flat bars (kr_flat_bar_rows) that overlay_mask does not report (`seen`, its
+    (top, bottom) rows). overlay_mask needs a bar clearly darker than the picture, so which bars it reports
+    depends on the levels of the media (lifted blacks, a grey matte, a dark picture); the unrotated solve
+    matches the bars it does not report as picture."""
+    return any(f > s for f, s in zip(flat, seen))
+
+
+def kr_coarse_search(ctx, t, flops, pin=None):
+    """Whole-circle coarse FFT search of one edit frame (_search_level on the centre disk at a quarter size).
+    -> [(ncc, angle, plate index, s, flop, tx, ty)] best first"""
+    if pin is None:
+        if ctx._pr is None:
+            ctx._pr = ctx.coarse_plates(ctx.cand)
+        Pr, cand = ctx._pr, ctx.cand
+    else:
+        cand = np.array([pin])
+        Pr = ctx.coarse_plates(cand)
+    angles = np.arange(-180.0, 180.0, ROT_COARSE_STEP)
+    scales = np.exp(np.linspace(np.log(ROT_SCALE_MIN), np.log(ROT_SCALE_MAX), ROT_SCALE_STEPS))
+    hits = []
+    for i in range(0, len(angles), 10):  # in parts, so a cancel is seen between them
+        ctx.poll()
+        Ts = [((float(a), 0), _template(down2(down2(rotate_thumbs(ctx.E[t], -a)[0])), ctx.d_a), 'disk')
+              for a in angles[i:i + 10]]
+        for fl in flops:
+            hits += _search_level(Ts, {'disk': ctx.d_a}, Pr, scales, [fl], topk=2)
+    hits.sort(key=lambda r: -r[0])
+    return [(v, key[0], int(cand[ci]), s, fl, tx, ty) for v, key, ci, s, fl, tx, ty in hits]
+
+
+def kr_seed_frame(ctx, t, flops, pin=None, ntop=8):
+    """Whole-circle start state of one edit frame: coarse search, light fit on the best hits of each flop,
+    then the plate frames next door. -> dict(t, q, v, p, fl) or None"""
+    best, seen = None, []
+    for v, a, q, s, fl, tx, ty in kr_coarse_search(ctx, t, flops, pin=pin):
+        if sum(1 for x in seen if x[2] == fl) >= ntop:
+            continue
+        if any(abs(a - a2) < 1e-6 and q == q2 and fl == f2 for a2, q2, f2 in seen):
+            continue
+        seen.append((a, q, fl))
+        ctx.poll()
+        v2, p = kr_fit_pair(ctx.fr(t), ctx.Pb[q], [a, s, tx, ty], fl, steps=KR_STEP_BIG)
+        if best is None or v2 > best['v']:
+            best = dict(t=t, q=q, v=v2, p=p, fl=bool(fl))
+    if best is not None and pin is None:
+        for x in range(best['q'] - ctx.stride - 1, best['q'] + ctx.stride + 2):
+            if 0 <= x < ctx.np_ and x != best['q'] and \
+                    kr_pair_score(ctx.fr(t), ctx.Pb[x], best['p'], best['fl'])[0] > best['v'] - 0.02:
+                v2, p = kr_fit_pair(ctx.fr(t), ctx.Pb[x], best['p'], best['fl'])
+                if v2 > best['v']:
+                    best = dict(t=t, q=x, v=v2, p=p, fl=best['fl'])
+    return best
+
+
+def kr_seed_from_plain(ctx, t, plain, pin=None, thin=False):
+    """Start state fitted from the unrotated result (its plate frame and static optical, angle 0)."""
+    o = plain.get('optical') or {}
+    path = np.asarray(plain['path'], float)
+    if pin is None and not (np.isfinite(path[t]) and 0 <= path[t] <= ctx.np_ - 0.5):
+        return None
+    q = int(pin) if pin is not None else min(ctx.np_ - 1, int(round(path[t])))
+    fl = bool(o.get('flop'))
+    v, p = kr_fit_pair(ctx.frc(t) if thin else ctx.fr(t), ctx.Pb[q],
+                       [0.0, float(o.get('s') or 1.0), float(o.get('tx', 0.0)), float(o.get('ty', 0.0))], fl,
+                       steps=KR_STEP_BIG)
+    return dict(t=t, q=q, v=v, p=p, fl=fl)
+
+
+def kr_seed_climb(ctx, sd):
+    """A start state walked along the plate's time axis while the fit improves (KR_CLIMB_GAIN per plate frame,
+    KR_WIN_FIRST frames at most). Where the plate itself turns or zooms, time and rotation trade against each
+    other: a start state a few plate frames off (the unrotated result's own frame, a coarse hit next to the
+    best one) fits almost as well at another angle, and the track then follows that angle. How well "almost"
+    scores depends on the media (its levels, how it was read), so no fixed NCC tells such a state from the
+    right one; the neighbouring plate frames do. -> the state at the local best plate frame"""
+    cur = sd
+    for _ in range(KR_WIN_FIRST):
+        best = None
+        for q in (cur['q'] - 1, cur['q'] + 1):
+            if 0 <= q < ctx.np_:
+                ctx.poll()
+                v, p = kr_fit_pair(ctx.fr(sd['t']), ctx.Pb[q], cur['p'], cur['fl'])
+                if v > cur['v'] + KR_CLIMB_GAIN and (best is None or v > best['v']):
+                    best = dict(cur, q=q, v=v, p=p)
+        if best is None:
+            break
+        cur = best
+    return cur
+
+
+def kr_fits_well(level, cap=KR_PRE_NCC, floor=KR_SEED_OK):
+    """The NCC from which a fit explains its frame well, on media whose fits reach `level`: `cap`, or less
+    where the media itself does not get that far. Baked-in text, another look or compression put a ceiling on
+    the score of the right frame under the right transform (0.7 is common), so an absolute score says how clean
+    the media is, not whether the fit is right; a fit within KR_LOST_DROP of the level the other fits reach
+    is. Under `floor` (KeyrotCtx.floor) no fit explains a frame, whatever the level."""
+    return max(floor, min(cap, level - KR_LOST_DROP))
+
+
+def kr_floor(level):
+    """The NCC under which no fit explains a frame, on media whose frames reach `level` under the unrotated
+    result: KR_SEED_OK, or, where the media does not get KR_LOST_DROP clear of that, KR_LOST_DROP under its
+    level (KR_FLOOR_MIN at least). A level under KR_FLOOR_MIN measures nothing (the unrotated result is lost
+    everywhere, or the plate is not the one the edit was cut from): the floor stays where it is."""
+    if level < KR_FLOOR_MIN:
+        return KR_SEED_OK
+    return max(KR_FLOOR_MIN, min(KR_SEED_OK, level - KR_LOST_DROP))
+
+
+def kr_media_level(ctx, plain, tc=None):
+    """What a fit reaches on this media: a light fit (thinned frame, from the unrotated result's static optical
+    at 0 degrees) of KR_PRE_FRAMES frames spread over the frames that count, at the unrotated result's own
+    plate frames. The level is the score of the KR_PRE_TOP-th best of them, so one or two frames that fit by
+    chance do not set it; ctx.level and ctx.floor (kr_floor) are set from it. Where the unrotated solve matched
+    bars as picture (ctx.blind) its fits are no measure of the media and the floor stays at KR_SEED_OK.
+    -> (frames, their fits (None where the unrotated result has no plate frame), level)"""
+    use = np.where(ctx.ok)[0]
+    idx = sorted(set(int(use[int(round(i * (len(use) - 1) / float(max(1, KR_PRE_FRAMES - 1))))])
+                     for i in range(KR_PRE_FRAMES))) if len(use) else []
+    fits = []
+    for t in idx:
+        ctx.poll()
+        fits.append(kr_seed_from_plain(ctx, t, plain, tc.get(t) if tc else None, thin=True))
+    got = sorted((sd['v'] for sd in fits if sd is not None), reverse=True)
+    ctx.level = float(got[min(len(got), KR_PRE_TOP) - 1]) if got else -1.0
+    ctx.floor = KR_SEED_OK if ctx.blind is True else kr_floor(ctx.level)
+    return idx, fits, ctx.level
+
+
+def keyrot_precheck(ctx, plain, tc=None, flops=(False, True)):
+    """Cheap test whether anything in the edit suggests a rotation: a light fit of a few spread frames at the
+    unrotated result's own plate frames, started from its static optical at 0 degrees.
+    The fit runs on the thinned frame; a frame that fails only on the angle, and by less than KR_PRE_DEG, is
+    measured again on the full frame before the whole track is paid for (the thinned fit is that noisy).
+    The frames are spread over the frames that count (ctx.ok).
+    A rotation is suspected when KR_PRE_HITS frames that fit well are turned by KR_PRE_DEG or more. "Well" is
+    asked of the media, not of a fixed score (kr_fits_well on the level kr_media_level measures).
+    A rotation on a short stretch (the head or the tail of a shot, the rest still) may touch one checked frame
+    only, so while the turned frames are one short of KR_PRE_HITS the frames next to them are asked as well.
+    A frame that fits badly says nothing about a rotation by itself: cuts, freezes, bars or a plate the
+    edit was not cut from make them too, and tracking those costs many times the unrotated run for nothing.
+    But the unrotated result is lost where the rotation is large (a fixed -20 degrees, a rotation that starts
+    late), and a few frames may still fit by chance there. So when not one frame reaches KR_PRE_NCC, or at
+    least KR_PRE_BAD_SHARE of the checked frames are lost (fit worse than the floor of the media, ctx.floor),
+    or KR_PRE_RUN checked frames in a row are, a whole-circle search of KR_PRE_PROBE of those frames decides
+    the same way. Where no frame reaches KR_PRE_NCC the frames searched are the ones that do not fit well for
+    this media; when every frame does, unturned, there is nothing to search. (Frames that fit between the
+    floor and KR_PRE_NCC on media that gets further are the picture of a cut or a push-in on a path that is
+    roughly right; searching them costs two to three seconds each for nothing.) Where the unrotated solve
+    matched bars as picture (ctx.blind) its result is no such path and its fits are no measure of the media:
+    every frame under KR_PRE_NCC counts as lost.
+    -> (no_rotation, max |angle|, min NCC)"""
+    idx, fits, level = kr_media_level(ctx, plain, tc)
+    if not idx:
+        return True, 0.0, 1.0
+    well = kr_fits_well(level, floor=ctx.floor)
+    fit_ok = KR_PRE_NCC if ctx.blind is True else well
+    lost_below = KR_PRE_NCC if ctx.blind is True else ctx.floor
+    amax, vmin, good, hits = 0.0, 1.0, 0, 0
+    bad, lost, run, longest = [], [], 0, 0  # frames that do not fit well / are lost; longest stretch of lost ones
+    turned = []
+
+    def settled(t, sd):
+        if sd is not None and KR_PRE_DEG <= abs(float(sd['p'][0])) < 2.0 * KR_PRE_DEG and sd['v'] >= fit_ok:
+            ctx.poll()
+            sd = kr_seed_from_plain(ctx, t, plain, tc.get(t) if tc else None)
+        return sd
+    for t, sd in zip(idx, fits):
+        sd = settled(t, sd)
+        if sd is None:
+            vmin = -1.0
+            bad.append(t)
+            lost.append(t)
+            run += 1
+            longest = max(longest, run)
+            continue
+        amax, vmin = max(amax, abs(float(sd['p'][0]))), min(vmin, sd['v'])
+        good += sd['v'] >= KR_PRE_NCC
+        if sd['v'] >= fit_ok:
+            if abs(float(sd['p'][0])) >= KR_PRE_DEG:
+                hits += 1
+                turned.append(t)
+        else:
+            bad.append(t)
+        if sd['v'] < lost_below:
+            lost.append(t)
+            run += 1
+            longest = max(longest, run)
+        else:
+            run = 0
+    if hits == KR_PRE_HITS - 1:
+        for u in sorted(set(u for t in turned for u in (t - 1, t + 1) if 0 <= u < ctx.n and ctx.ok[u]) - set(idx)):
+            ctx.poll()
+            sd = settled(u, kr_seed_from_plain(ctx, u, plain, tc.get(u) if tc else None, thin=True))
+            if sd is not None and sd['v'] >= fit_ok and abs(float(sd['p'][0])) >= KR_PRE_DEG:
+                hits += 1
+                amax = max(amax, abs(float(sd['p'][0])))
+    if not good or len(lost) >= KR_PRE_BAD_SHARE * len(idx) or longest >= KR_PRE_RUN:
+        src = bad if not good else lost
+        probe = src[::max(1, len(src) // KR_PRE_PROBE)][:KR_PRE_PROBE]
+        for i, t in enumerate(probe):
+            if hits >= KR_PRE_HITS or hits + len(probe) - i < KR_PRE_HITS:
+                break  # decided either way
+            sd = kr_seed_frame(ctx, t, flops, pin=tc.get(t) if tc else None)
+            if sd is not None and sd['v'] >= well and abs(float(sd['p'][0])) >= KR_PRE_DEG:
+                hits += 1
+                amax = max(amax, abs(float(sd['p'][0])))
+    return hits < KR_PRE_HITS, amax, vmin
+
+
+def kr_start_frames(ctx, tc, span):
+    """Start frames: one per `span` edit frames (two at least), the most textured frame of its stretch;
+    with timecode a pinned frame of the stretch is preferred. Every unbroken run of frames that count (ctx.ok)
+    has its own: a track that bridged skipped frames meets a start state found on the far side."""
+    n = ctx.n
+    d = to_display(ctx.E)
+    tex = (d - blur121(d)).reshape(n, -1).std(1)
+    use = np.where(ctx.ok)[0]
+    runs = np.split(use, np.where(np.diff(use) > 1)[0] + 1)
+    out = []
+    for run in runs:
+        for part in np.array_split(run, max(2 if len(runs) == 1 else 1, int(round(len(run) / float(span))))):
+            pinned = [t for t in part if tc and t in tc]
+            part = np.array(pinned) if pinned else part
+            if len(part):
+                out.append(int(part[int(np.argmax(tex[part]))]))
+    return sorted(set(out))
+
+
+def kr_track_step(ctx, t, prev, prev2, speed, tc, level):
+    """One propagation step. A free shift lets a time offset pass for a reposition (pans), so the plate point
+    under the edit centre is carried over from the previous frame: the plate frame is chosen with it held, and
+    the final fit may move it by KR_SHIFT_SLEW only (a slow reposition drift still gets through).
+    A timecode pin (ctx.soft) the picture clearly contradicts (the score drops by KR_LOST_DROP against the
+    running level: a misread) is not followed when the step run again as if the frame had no pin scores
+    higher; otherwise the pinned step stands.
+    Across skipped frames (the previous state lies more than one frame back) only the plate speed is carried
+    on: the wide window is searched around where it points, the parameters start from the last state as it
+    was, and the anchor may move by the slew of every frame in between.
+    -> (ncc, state, searched every plate frame)"""
+    fl = prev['fl']
+    gap = abs(t - prev['t'])
+    pred = prev['p'].copy()
+    if prev2 is not None and gap == 1:
+        pred[:2] = pred[:2] + KR_PRED_DAMP * (prev['p'][:2] - prev2['p'][:2]) / abs(prev['t'] - prev2['t'])
+        pred[2:] = prev['p'][2:] * pred[1] / prev['p'][1]
+    slew = KR_SHIFT_SLEW * gap
+
+    def bounded(q, start, steps=None):
+        ctr = prev['p'][2:] * start[1] / prev['p'][1]  # same plate anchor at the fitted scale
+        lo = np.array([-1e9, 0.0, ctr[0] - slew, ctr[1] - slew])
+        hi = np.array([1e9, 1e9, ctr[0] + slew, ctr[1] + slew])
+        return kr_fit_pair(ctx.fr(t), ctx.Pb[q], np.clip(start, lo, hi), fl, steps=steps, lo=lo, hi=hi)
+    pinned = tc is not None and t in tc
+    if pinned:
+        cands = [int(tc[t])]
+    else:
+        w = KR_WIN_FIRST if speed is None or gap > 1 else KR_WIN
+        c0 = prev['q'] + (0 if speed is None else int(round(speed * gap)))
+        cands = [p for p in range(c0 - w, c0 + w + 1) if 0 <= p < ctx.np_]
+        if not cands:
+            cands = [min(ctx.np_ - 1, max(0, c0))]
+    sc = kr_plate_scores(ctx.frc(t), ctx.Pb[cands], pred, fl)
+    best = None
+    for i in np.argsort(sc)[::-1][:1 if pinned else KR_TRACK_TOP]:
+        v2, p2 = kr_fit_pair(ctx.frc(t), ctx.Pb[cands[i]], pred, fl, steps=[1.0, 0.01, 0, 0], free=(1, 1, 0, 0))
+        if best is None or v2 > best[0]:
+            best = (v2, p2, cands[i])
+    v, p = bounded(best[2], best[1])
+    if pinned and t in ctx.soft and v < level - KR_LOST_DROP:
+        free = kr_track_step(ctx, t, prev, prev2, speed, None, level)
+        if free[0] > v:  # the free step explains the picture better: a misread
+            return free
+    out = (v, dict(t=t, q=best[2], v=v, p=p, fl=fl))
+    research = False
+    if not pinned and v < level - KR_LOST_DROP:  # lost: look at every plate frame
+        research = True
+        sc = kr_plate_scores(ctx.frc(t), ctx.Pb, pred, fl)
+        for i in np.argsort(sc)[::-1][:4]:
+            v2, p2 = bounded(int(i), pred, KR_STEP_BIG)
+            if v2 > out[0] + 0.02:
+                out = (v2, dict(t=t, q=int(i), v=v2, p=p2, fl=fl))
+    return out[0], out[1], research
+
+
+def kr_track_span(ctx, sd, stop, d, tc, tick=None):
+    """Propagate a start state frame by frame in direction d up to (not including) frame `stop`. Skipped
+    frames (not in ctx.ok) get no state: the next frame that counts follows from the last one that did.
+    -> [states in travel order]"""
+    out = []
+    prev, prev2, speed, level = sd, None, None, sd['v']
+    t = sd['t'] + d
+    while t != stop and 0 <= t < ctx.n:
+        if not ctx.ok[t]:
+            t += d
+            continue
+        ctx.poll()
+        v, st, _ = kr_track_step(ctx, t, prev, prev2, speed, tc, level)
+        out.append(st)
+        nv = float(st['q'] - prev['q']) / abs(t - prev['t'])
+        if abs(nv) <= 16:
+            speed = nv if speed is None else 0.5 * speed + 0.5 * nv
+        level = 0.7 * level + 0.3 * v
+        prev2, prev = prev, st
+        if tick is not None:
+            tick()
+        t += d
+    return out
+
+
+def kr_track_edit(ctx, plain, tc, flops, span, info, tick=None, full=False, extra_starts=()):
+    """Start states + propagation. Start states sit about `span` edit frames apart, each at the plate frame
+    that fits best around where it was found (kr_seed_climb; a pinned frame keeps its pin). The best one is propagated
+    outwards; at the next start frame the arriving track and the start state fitted there are compared: when
+    they agree the track goes on from that start state (the drift of a long propagation ends there), when they
+    do not, the start state is propagated back over the stretch and each side keeps the part it explains better.
+    full: every start state comes from the whole-circle search.
+    A start state is compared in the whole turn of the track that arrives at it (its own search only knows the
+    angle up to whole turns), and the angles of the finished track are one continuous series (kr_unwrap).
+    Skipped frames (not in ctx.ok) carry values bridged from the frames around them.
+    -> dict(q, prm (n,4), ncc, fl, seed = the median NCC of the start states) or None"""
+    seeds, nfull = {}, 0
+    memo = getattr(ctx, '_kr_seed_cache', None)
+    memo = memo if isinstance(memo, dict) else None
+    if memo is not None:
+        if 'mask' not in memo or not np.array_equal(memo['mask'], ctx.exclude):
+            memo.clear()
+            memo.update(mask=None if ctx.exclude is None else ctx.exclude.copy(), seeds={})
+        memo = memo['seeds']
+    for t0 in sorted(set(kr_start_frames(ctx, tc, span)) | set(extra_starts)):
+        ctx.poll()
+        pin = tc.get(t0) if tc else None
+        key = (t0, bool(full), pin, tuple(flops), id(plain), ctx.floor)
+        cached = memo.get(key) if memo is not None and extra_starts else None
+        if cached is not None:
+            saved, searched = cached
+            sd = None if saved is None else dict(saved, p=saved['p'].copy())
+            nfull += searched
+        else:
+            before_full = nfull
+            sd = kr_seed_from_plain(ctx, t0, plain, pin) if plain is not None and not full else None
+            if sd is not None and pin is None:
+                sd = kr_seed_climb(ctx, sd)
+            if sd is None or sd['v'] < KR_SEED_LOCAL_OK:
+                nfull += 1
+                whole = kr_seed_frame(ctx, t0, flops, pin=pin)
+                if whole is not None and pin is None:
+                    whole = kr_seed_climb(ctx, whole)
+                if whole is not None and (sd is None or whole['v'] > sd['v'] + KR_SEED_PREFER):
+                    sd = whole
+            if memo is not None:
+                saved = None if sd is None else dict(sd, p=sd['p'].copy())
+                memo[key] = (saved, nfull - before_full)
+        if sd is not None and sd['v'] >= ctx.floor:
+            seeds[t0] = sd
+    info.update(seeds=[(s['t'], s['q'], round(s['v'], 3), round(float(s['p'][0]), 2), s['fl'])
+                       for s in seeds.values()], seed_full=nfull)
+    if not seeds:
+        return None
+    n = ctx.n
+    first = max(seeds.values(), key=lambda s: s['v'])
+    states = [None] * n
+    states[first['t']] = first
+    agree = []
+    for d in (1, -1):
+        anchor = first
+        marks = [t for t in (sorted(seeds) if d > 0 else sorted(seeds, reverse=True)) if (t - first['t']) * d > 0]
+        for stop in marks + [n if d > 0 else -1]:
+            run = kr_track_span(ctx, anchor, stop + d if stop in seeds else stop, d, tc, tick)
+            for st in run:
+                states[st['t']] = st
+            if stop not in seeds or not run:
+                break
+            sd, st = seeds[stop], run[-1]
+            turn = 360.0 * round((st['p'][0] - sd['p'][0]) / 360.0)
+            if turn:
+                sd = dict(sd, p=sd['p'] + np.array([turn, 0.0, 0.0, 0.0]))
+            ok = st['fl'] == sd['fl'] and abs(st['p'][0] - sd['p'][0]) < KR_AGREE_DEG and \
+                abs(st['q'] - sd['q']) <= KR_AGREE_FRAMES
+            agree.append(bool(ok))
+            if ok:
+                if sd['v'] > st['v']:
+                    states[stop] = sd
+                anchor = states[stop]
+                continue
+            if sd['fl'] != first['fl']:  # one flop per track: the best start state decides it
+                anchor = st
+                continue
+            back = [sd] + kr_track_span(ctx, sd, anchor['t'], -d, tc, tick)  # from the start state to the anchor
+            back = back[::-1]  # the same frames as `run`, in travel order
+            a = np.array([s['v'] for s in run])
+            b = np.array([s['v'] for s in back])
+            # frames run[:k] stay, run[k:] come from the start state's own track
+            gain = [a[:k].sum() + b[k:].sum() for k in range(len(run) + 1)]
+            k = int(np.argmax(gain))
+            for s in back[k:]:
+                states[s['t']] = s
+            anchor = states[stop]
+    info.update(agree=agree)
+    use = np.where(ctx.ok)[0]
+    got = [states[t] for t in use]
+    prm = np.array([s['p'] for s in got])
+    prm[:, 0] = kr_unwrap(prm[:, 0])
+    q, ncc = np.array([s['q'] for s in got]), np.array([s['v'] for s in got])
+    if len(use) < n:
+        x = np.arange(n)
+        prm = np.stack([np.interp(x, use, prm[:, k]) for k in range(4)], 1)
+        q, ncc = np.round(np.interp(x, use, q)).astype(q.dtype), np.interp(x, use, ncc)
+    return dict(q=q, prm=prm, ncc=ncc, fl=bool(first['fl']), seed=float(np.median([s['v'] for s in seeds.values()])))
+
+
+def _kr_repair_run(a, tol):
+    """kr_repair_outliers on one unbroken series."""
+    n = len(a)
+    if n < 4:
+        return a
+
+    def line(lo, hi, t):
+        return ((hi - t) * a[lo] + (t - lo) * a[hi]) / float(hi - lo)
+
+    w, bad = a.copy(), np.zeros(n, bool)
+    for t in range(n):
+        if t == 0:
+            guess = 2 * w[1] - w[2]
+        elif t == n - 1:
+            guess = 2 * w[n - 2] - w[n - 3]
+        else:
+            guess = 0.5 * (w[t - 1] + w[t + 1])
+        far = [w[min(n - 1, max(0, t + d))] for d in (-2, -1, 1, 2)]
+        if 0 < t < n - 1:
+            far.append(w[t])
+        if abs(w[t] - guess) > tol and abs(w[t] - np.median(far)) > tol:
+            w[t], bad[t] = guess, True
+    keep = np.flatnonzero(~bad[:n - 2])
+    if bad[n - 2] and not bad[n - 1] and len(keep) >= 3:
+        # the value before the last has only the last one after it, and an outlier there (still unjudged, and
+        # read twice by the median) makes one of it: the last value then agrees with the guess that replaced it.
+        # The good values before the two (three, the third on the line through the others) tell which of the
+        # two left the line
+        pre, lo, hi = keep[-3:]
+        if abs(a[hi] - line(pre, lo, hi)) <= tol and \
+                abs(a[n - 2] - line(lo, hi, n - 2)) <= tol < abs(a[n - 1] - line(lo, hi, n - 1)):
+            bad[n - 2], bad[n - 1] = False, True
+    keep = np.flatnonzero(~bad)
+    if len(keep) == n or len(keep) < 2:
+        return a
+    out = a.copy()
+    for t in np.flatnonzero(bad):
+        i = int(np.searchsorted(keep, t))
+        lo, hi = (keep[i - 1], keep[i]) if 0 < i < len(keep) else (keep[:2] if i == 0 else keep[-2:])
+        out[t] = line(lo, hi, t)
+    return out
+
+
+def kr_repair_outliers(a, tol, use=None):
+    """Replace a value that leaves the line through its neighbours (and the median around it) by more than tol.
+    Between the ends the value itself is one of the five the median is taken of. A value that agrees with two
+    of the four around it is then no outlier, which keeps a step in the series a step: the last value before
+    one and the first after it are not pulled halfway across.
+    The values are judged in frame order, and one found to be an outlier stands in the judging of those after
+    it as the line through its neighbours (so it does not make an outlier of the next good one). What it is
+    replaced with is taken at the end, from the nearest values that are no outliers: on the line between them,
+    or on the line through the nearest two at an end. Two outliers side by side therefore both land on the
+    values around them (neither is left halfway between an outlier and a good value); with fewer than two
+    values left to go by, nothing is replaced.
+    use (n,) bool: the frames that count. Each unbroken run of them is a series of its own: the value on the
+    far side of frames that do not count is no neighbour, and a run of fewer than four is left as measured.
+    The frames that do not count are not read and come back bridged (kr_fill)."""
+    a = np.asarray(a, float).copy()
+    if use is None or use.all():
+        return _kr_repair_run(a, tol)
+    edge = np.flatnonzero(np.diff(np.r_[False, use, False].astype(np.int8)))
+    for lo, hi in zip(edge[::2], edge[1::2]):
+        a[lo:hi] = _kr_repair_run(a[lo:hi], tol)
+    return kr_fill(a, use)
+
+
+def kr_key_frames(n, K):
+    """Edit frame indices of K keys spread over frames 0..n-1 (whole frames)."""
+    return [0] if K == 1 else [int(round(x)) for x in np.linspace(0, n - 1, K)]
+
+
+def _kr_basis(n, K, kind):
+    """(n, K) basis of a key model: constant, linear between keys at whole frames, or uniform Catmull-Rom
+    (one-sided end tangents)."""
+    if K == 1:
+        return np.ones((n, 1))
+    if kind == 'linear':
+        x = kr_key_frames(n, K)
+        return np.stack([np.interp(np.arange(n), x, np.eye(K)[j]) for j in range(K)], 1)
+    B = np.zeros((n, K))
+    u = np.arange(n) * (K - 1) / float(max(1, n - 1))
+    i = np.clip(np.floor(u).astype(int), 0, K - 2)
+    f = u - i
+    h00, h10 = 2 * f ** 3 - 3 * f ** 2 + 1, f ** 3 - 2 * f ** 2 + f
+    h01, h11 = -2 * f ** 3 + 3 * f ** 2, f ** 3 - f ** 2
+    for j in range(K):
+        keys = np.zeros(K)
+        keys[j] = 1.0
+        tan = np.empty(K)
+        tan[1:-1] = 0.5 * (keys[2:] - keys[:-2])
+        tan[0], tan[-1] = keys[1] - keys[0], keys[-1] - keys[-2]
+        B[:, j] = h00 * keys[i] + h10 * tan[i] + h01 * keys[i + 1] + h11 * tan[i + 1]
+    return B
+
+
+def kr_key_model(y, med_tol, p90_tol, use=None, max_tol=None):
+    """Smallest key model (1..6 keys, linear or Catmull-Rom) whose least-squares curve stays within the
+    residual limits. use (n,) bool: the frames whose residuals decide (the series itself is whole: frames that
+    do not count hold bridged values, so no key is left without a frame to hold it).
+    max_tol: the residual no single frame may exceed. The median and the 90th percentile alone let a model drop
+    a few frames that hold another value (a short run of frames with its own angle).
+    -> (curve, K, kind, key values) or None when no model explains the series"""
+    y = np.asarray(y, float)
+    n = len(y)
+    for K, kind in KR_KEY_MODELS:
+        if K > max(1, n // 2):
+            break
+        B = _kr_basis(n, K, kind)
+        keys = np.linalg.lstsq(B, y, rcond=None)[0]
+        curve = B.dot(keys)
+        r = np.abs(curve - y)
+        if use is not None:
+            r = r[use]
+        if np.median(r) <= med_tol and np.percentile(r, 90) <= p90_tol and (max_tol is None or r.max() <= max_tol):
+            return curve, K, kind, keys
+    return None
+
+
+def kr_smooth_series(y, med_tol, use=None):
+    """A slow series (s, tx, ty): key model when one fits, else a median of 5."""
+    got = kr_key_model(y, med_tol, 3.0 * med_tol, use)
+    if got is not None:
+        return got[0]
+    pad = np.pad(np.asarray(y, float), 2, mode='edge')
+    return np.array([np.median(pad[i:i + 5]) for i in range(len(y))])
+
+
+def kr_angle_curve(a, use=None):
+    """Per-frame angles (one continuous series) -> (curve, key count or None, kind, key values): outliers
+    repaired, smallest key model when one fits (no frame further from it than an outlier would be: the repair
+    kept every value that is left, so a model that drops one does not explain the series).
+    use (n,) bool: the frames that count."""
+    a = kr_repair_outliers(a, KR_ANG_STEP, use)
+    got = kr_key_model(a, KR_ANG_MED, KR_ANG_P90, use, KR_ANG_STEP)
+    if got is not None:
+        return got
+    if use is not None and not use.all():
+        # An excluded bridge is not evidence for a shared key model. If the whole
+        # series has no model, retain models supported by each counted run. Keep
+        # per-frame keys: local key positions are not the global uniform grid.
+        edges = np.flatnonzero(np.diff(np.r_[False, use, False].astype(np.int8)))
+        for lo, hi in zip(edges[::2], edges[1::2]):
+            local = kr_key_model(a[lo:hi], KR_ANG_MED, KR_ANG_P90, max_tol=KR_ANG_STEP)
+            if local is not None:
+                a[lo:hi] = local[0]
+        a = kr_fill(a, use)
+    return a, None, None, None
+
+
+def kr_anchor_series(b, s, use=None):
+    """Plate point under the edit centre per frame -> its model: static unless the series really moves.
+    use (n,) bool: the frames that count."""
+    out = np.empty_like(b)
+    bu, su = (b, s) if use is None else (b[use], s[use])
+    for k in range(2):
+        med = float(np.median(bu[:, k]))
+        if np.percentile(np.abs(bu[:, k] - med) * su, 90) <= KR_STATIC_PX:
+            out[:, k] = med
+        else:
+            out[:, k] = kr_smooth_series(kr_repair_outliers(b[:, k], 6 * KR_OPT_TOL[k + 1], use), KR_OPT_TOL[k + 1],
+                                         use)
+    return out
+
+
+def kr_scale_series(s, use=None):
+    """Per-frame scale -> its model: static unless the series really moves (a few stray frames do not count).
+    use (n,) bool: the frames that count."""
+    s = np.asarray(s, float)
+    su = s if use is None else s[use]
+    med = float(np.median(su))
+    if np.percentile(np.abs(su / med - 1.0), 90) <= KR_STATIC_S:
+        return np.full(len(s), med)
+    return kr_smooth_series(kr_repair_outliers(s, 6 * KR_OPT_TOL[0], use), KR_OPT_TOL[0], use)
+
+
+def kr_track_curves(trk, use=None):
+    """-> (angle curve, optical rows (n,3) of s / tx / ty, dict(keys, kind, key_values)) from a track.
+    Only the angle and the scale are taken per frame. The shift of a track cannot be told from a time offset
+    (pans, tilts, near-still plates), so the plate point under the edit centre (b = -t / s, which a zoom about
+    the centre leaves fixed) is held static at its median here; a real reposition drift is measured later, at
+    the plate frames the solver found (kr_refine_at_path). use (n,) bool: the frames that count."""
+    curve, K, kind, keys = kr_angle_curve(trk['prm'][:, 0], use)
+    s = kr_scale_series(trk['prm'][:, 1], use)
+    prm = trk['prm'] if use is None else trk['prm'][use]
+    b = np.median(-prm[:, 2:4] / prm[:, 1:2], 0)
+    return curve, np.column_stack([s, -s * b[0], -s * b[1]]), dict(keys=K, kind=kind, key_values=keys)
+
+
+def kr_static_scale_fits(ctx, trk, curve, opt, static):
+    """Does one static scale explain the frames as well as the track's per-frame scale, at plate frames within
+    KR_WIN_FIRST of the track's? opt / static: optical rows (n,3) with the track's scale / its median.
+    A zoom keyed in the edit fails this (no plate frame nearby has that framing); a scale the track grew in
+    place of time passes."""
+    fl, use = trk['fl'], np.where(ctx.ok)[0]
+    a, b = np.empty(len(use)), np.empty(len(use))
+    for i, t in enumerate(use):
+        ctx.poll()
+        q = int(trk['q'][t])
+        lo, hi = max(0, q - KR_WIN_FIRST), min(ctx.np_, q + KR_WIN_FIRST + 1)
+        a[i] = kr_plate_scores(ctx.frc(t), ctx.Pb[q:q + 1], np.r_[curve[t], opt[t]], fl)[0]
+        b[i] = kr_plate_scores(ctx.frc(t), ctx.Pb[lo:hi], np.r_[curve[t], static[t]], fl).max()
+    return bool(b.mean() >= a.mean() - KR_FRAME_MARGIN)
+
+
+def kr_solved_rows(res, curve, opt, ref):
+    """Per-frame (angle, s, tx, ty) in the real edit implied by the solve of the normalised edit (its static
+    optical, or its optical animation), taken back through each frame's normalisation."""
+    o, trk = res['optical'], res.get('track')
+    if trk is not None and trk.get('animated'):
+        s, tx, ty = (np.asarray(trk[k], float) for k in ('s', 'tx', 'ty'))
+    else:
+        s, tx, ty = float(o['s']), float(o['tx']), float(o['ty'])
+    k = opt[:, 0] / ref['s']
+    return np.column_stack([curve, k * s, k * (tx - ref['tx']) + opt[:, 1], k * (ty - ref['ty']) + opt[:, 2]])
+
+
+class KeyrotTimeout(Exception):
+    """A solve of the normalised edit ran past its time budget."""
+
+
+class KeyrotBudgetExceeded(Exception):
+    """The whole rotation search exhausted its budget, including retries and confirmation."""
+
+
+def kr_rotation_deadline():
+    """One monotonic deadline shared by all rotation stages of one plate, excluding its plain solve."""
+    import time
+    end = time.monotonic() + KR_TOTAL_SECS
+
+    def poll():
+        if time.monotonic() >= end:
+            raise KeyrotBudgetExceeded()
+    return poll
+
+
+def kr_deadline(t_plain):
+    """-> poll(): raises KeyrotTimeout once the budget of one solve of the normalised edit is used up
+    (KR_SOLVE_SECS, from the time `t_plain` the unrotated run took). The solve is polled from its log and
+    progress callbacks and, through _KR_POLL, from refine_track_cost (the one long stage that reports
+    nothing; on an edit normalised across a cut it ran for minutes)."""
+    import time
+    end = time.time() + max(KR_SOLVE_SECS[0], KR_SOLVE_SECS[1] * float(t_plain))
+
+    def poll():
+        if time.time() > end:
+            raise KeyrotTimeout()
+    return poll
+
+
+def kr_cut_suspected(plain, trk, cands):
+    """Whether the edit holds a cut the rotation path cannot follow (it builds one smooth time path).
+    A cut the solve of a normalised edit reports counts. The unrotated solve suspects cuts on a rotated edit
+    that has none (the turning picture breaks its matches), so its cuts count only where the track itself
+    breaks within a frame of one: its picture match falls by KR_LOST_DROP or its plate frame jumps by
+    KR_CUT_JUMP beyond the median speed."""
+    if any(c['res'].get('cuts') for c in cands.values()):
+        return True
+    ncc, q = np.asarray(trk['ncc'], float), np.asarray(trk['q'], float)
+    dq = np.diff(q)
+    for cut in (plain or {}).get('cuts') or ():
+        t = int(cut.get('t', -1))
+        lo, hi = max(0, t - 1), min(len(ncc), t + 2)
+        if lo >= hi:
+            continue
+        if float(ncc[lo:hi].min()) < float(np.median(ncc)) - KR_LOST_DROP:
+            return True
+        if len(dq) and float(np.abs(dq[max(0, lo - 1):hi - 1] - np.median(dq)).max(initial=0.0)) >= KR_CUT_JUMP:
+            return True
+    return False
+
+
+def kr_blend_frames(res):
+    """(E,) bool: edit frames the solver reads as a blend of two plate frames (interpolated slow motion). No
+    single plate frame is their picture, so a transform fitted against one reads the blend as scale and shift."""
+    n = len(res['path'])
+    out = np.zeros(n, bool)
+    b = res.get('blended')
+    if b is not None and len(b) == n:
+        out |= np.asarray(b, bool)
+    look = res.get('lookup')
+    if look is not None and len(look) == n:
+        look = np.asarray(look, float)
+        out |= np.isfinite(look) & (np.abs(look - np.round(look)) > 0.2)
+    return out
+
+
+def kr_refine_at_path(ctx, path, rows, fl, skip=None):
+    """Angle, scale and shift measured again at the plate frames the solver found: there the shift is measured
+    against the solver's own timing, so a pan is no longer free to pass for a reposition.
+    skip (n,) bool: frames left out of the measurement (kr_blend_frames); their values come from the frames
+    around them. Ignored when it would leave fewer than a third of the frames. Frames the user excluded
+    (not in ctx.ok) are never measured, whatever `skip` says.
+    -> (angle curve, optical rows (n,3), dict(keys, kind, key_values), mean NCC of the fits, frames used) or None"""
+    n = len(rows)
+    path = np.asarray(path, float)
+    prm, v = rows.copy(), np.full(n, -1.0)
+    if skip is None or (~skip & ctx.ok).sum() < max(3, int(ctx.ok.sum()) // 3):
+        skip = np.zeros(n, bool)
+    for t in range(n):
+        if ctx.ok[t] and not skip[t] and np.isfinite(path[t]) and 0 <= path[t] <= ctx.np_ - 0.5:
+            ctx.poll()
+            v[t], prm[t] = kr_fit_pair(ctx.fr(t), ctx.Pb[min(ctx.np_ - 1, int(round(path[t])))], rows[t], fl)
+    got = v > -1.0
+    if got.sum() < 3:
+        return None
+    floor = max(0.5, float(np.median(v[got])) - 0.15)
+    ok = got & (v >= floor)
+    for t in np.flatnonzero(got & ~ok):
+        # the fit failed from the value handed in (one carried across excluded frames, or a track that was off
+        # there): once more from the fits of the nearest frames of its own unbroken run of frames that count
+        for d in (-1, 1):
+            u = t + d
+            while 0 <= u < n and ctx.ok[u] and not ok[u]:
+                u += d
+            if 0 <= u < n and ctx.ok[u]:
+                ctx.poll()
+                v2, p2 = kr_fit_pair(ctx.fr(t), ctx.Pb[min(ctx.np_ - 1, int(round(path[t])))], prm[u], fl)
+                if v2 > v[t]:
+                    v[t], prm[t] = v2, p2
+        ok[t] = v[t] >= floor
+    if ok.sum() < max(3, got.sum() // 2):
+        return None
+    x = np.arange(n)
+    full = np.stack([np.interp(x, x[ok], prm[ok, k]) for k in range(4)], 1)
+    use = None if ctx.ok.all() else ctx.ok
+    curve, K, kind, keys = kr_angle_curve(full[:, 0], use)
+    sc = kr_scale_series(full[:, 1], use)
+    b = kr_anchor_series(-full[:, 2:4] / full[:, 1:2], full[:, 1:2], use)
+    return (curve, np.column_stack([sc, -sc * b[:, 0], -sc * b[:, 1]]), dict(keys=K, kind=kind, key_values=keys),
+            float(np.mean(v[ok])), ok)
+
+
+def kr_fixed_scores(ctx, path, rows, fl):
+    """NCC of every frame of a path under one fixed transform per frame (nothing fitted): a plate frame that
+    is off in time cannot hide behind a shift here. -1 where the path leaves the plate. Frames the user
+    excluded (not in ctx.ok) are not scored (-1 as well): read the result through ctx.ok."""
+    path = np.asarray(path, float)
+    out = np.full(len(rows), -1.0)
+    for t in range(len(rows)):
+        ctx.poll()
+        if ctx.ok[t] and np.isfinite(path[t]) and 0 <= path[t] <= ctx.np_ - 0.5:
+            out[t] = kr_pair_score(ctx.fr(t), ctx.Pb[min(ctx.np_ - 1, int(round(path[t])))], rows[t][None], fl)[0]
+    return out
+
+
+def kr_joint_holdout(ctx, t, confirmation=False):
+    """Disjoint ranking or confirmation pixels, or None when the frame mask cannot supply them.
+    Fit uses even/even coordinates, ranking uses odd/odd, and final confirmation uses mixed parity.
+    The final comparison therefore sees pixels not used to select any of the time candidates.
+    """
+    h, w = ctx.E.shape[1:]
+    yy, xx = np.indices((h, w))
+    excluded = (xx + yy) % 2 == 0 if confirmation else (xx % 2 == 0) & (yy % 2 == 0)
+    if ctx.exclude is not None:
+        excluded |= ctx.exclude
+    holdout = KeyrotFrame(ctx.E[t], sub=1 if confirmation else 2, exclude=excluded)
+    train = ctx.frc(t)
+    ids = []
+    for fr in (train, holdout):
+        x = np.rint(fr.qx + (w - 1) * .5).astype(int)
+        y = np.rint(fr.qy + (h - 1) * .5).astype(int)
+        if len(x) < 16 or np.ptp(fr.vals) <= 1e-6:
+            return None
+        if ctx.exclude is not None and ctx.exclude[y, x].any():
+            return None
+        ids.append(y*w + x)
+    # KeyrotFrame's low-coverage fallback may ignore its exclusion mask. That is not a holdout.
+    return None if np.intersect1d(*ids).size else holdout
+
+
+def kr_joint_rows(ctx, path, rows, fl, trk):
+    """Fit space separately for every nearby time candidate when a fixed shift left timing ambiguous.
+    Fit on one checkerboard quarter and rank the fitted candidates on the other pixels. The two rankings
+    must independently identify the same frame before a later solve may change its timing. A plate pan
+    that can be explained equally well by several shifts supplies no such evidence.
+    -> raw per-frame rows, fitted candidate indices, independently supported frames.
+    No temporal smoothing of translation: removing a real shake here would turn it back into a time error.
+    """
+    n = len(path)
+    out, chosen, supported = rows.copy(), np.asarray(path, int).copy(), np.zeros(n, bool)
+    for t in np.flatnonzero(ctx.ok):
+        ctx.poll()
+        holdout = kr_joint_holdout(ctx, t)
+        if holdout is None:
+            continue
+        q = int(round(path[t]))
+        candidates = range(max(0, q - KR_WIN_FIRST), min(ctx.np_, q + KR_WIN_FIRST + 1))
+        fitted, checked, params = [], [], []
+        for p in candidates:
+            ctx.poll()
+            best = kr_fit_pair(ctx.frc(t), ctx.Pb[p], rows[t], fl)
+            second = kr_fit_pair(ctx.frc(t), ctx.Pb[p], trk['prm'][t], fl)
+            if second[0] > best[0]:
+                best = second
+            fitted.append(best[0])
+            params.append(best[1])
+            checked.append(float(kr_pair_score(holdout, ctx.Pb[p], best[1][None], fl)[0]))
+        if len(fitted) < 2:
+            continue
+        i, j = int(np.argmax(fitted)), int(np.argmax(checked))
+        # kr_fit_pair stops accepting gains below 1e-6. A tie at that resolution is not time evidence.
+        supported[t] = i == j and min(fitted[i] - max(fitted[:i] + fitted[i + 1:]),
+                                     checked[j] - max(checked[:j] + checked[j + 1:])) > 1e-6
+        if supported[t]:
+            chosen[t], out[t] = candidates[i], params[i]
+    return out, chosen, supported
+
+
+def kr_joint_timing_supported(previous, candidate, chosen, supported, use, ctx=None, fl=False, pins=None,
+                              audit=None):
+    """An independently fitted time candidate must support every changed output sample.
+    Integer votes only nominate a candidate. Compare the actual old/new fractional plate samples with
+    identical free spatial fits on the original edit. Both training and unused pixels must prefer the new
+    sample. Explicit pins, TC-confirmed holds and excluded frames keep their existing timing.
+    """
+    old = timewarp_output_lookup(previous['res'])
+    new = timewarp_output_lookup(candidate['res'])
+    if old is None or new is None:
+        return False
+    old = np.asarray(old, float) + previous['shift']
+    new = np.asarray(new, float) + candidate['shift']
+    changed = np.abs(new - old) > 1e-6
+    agrees = (chosen == np.floor(new)) | (chosen == np.ceil(new))
+    if audit is not None:
+        audit.update(changed=np.flatnonzero(changed).tolist(),
+                     unsupported=np.flatnonzero(changed & ~(supported & agrees)).tolist())
+    if ctx is None or not changed.any() or changed[~use].any() or not np.all((supported & agrees)[changed]):
+        return False
+    protected = np.zeros(len(old), bool)
+    for t in pins or {}:
+        if 0 <= t < len(old):
+            protected[t] = True
+    for span in previous['res'].get('near_hold') or ():
+        if span.get('tc') or span.get('pinned'):
+            protected[max(0, int(span['t0']) - 1):int(span['t1']) + 2] = True
+    if changed[protected].any():
+        return False
+    for t in np.flatnonzero(changed):
+        ctx.poll()
+        holdout = kr_joint_holdout(ctx, t, confirmation=True)
+        if holdout is None:
+            return False
+        scores = []
+        for q in (old[t], new[t]):
+            if not np.isfinite(q) or not 0 <= q <= ctx.np_ - 1:
+                return False
+            lo, hi = int(math.floor(q)), int(math.ceil(q))
+            plate = ctx.Pb[lo] if lo == hi else (hi - q)*ctx.Pb[lo] + (q - lo)*ctx.Pb[hi]
+            fits = [kr_fit_pair(ctx.frc(t), plate, c['rows'][t], fl) for c in (previous, candidate)]
+            fit, prm = max(fits, key=lambda item: item[0])
+            scores.append((fit, float(kr_pair_score(holdout, plate, prm[None], fl)[0])))
+        if not np.all(np.asarray(scores[1]) > np.asarray(scores[0]) + 1e-6):
+            if audit is not None:
+                audit.update(rejected_frame=int(t), old_scores=scores[0], new_scores=scores[1])
+            return False
+    return True
+
+
+def kr_guard_output(ctx, path, rows, fl, trk, skip=None):
+    """The transform that goes out, checked frame by frame against what is measured at that frame: a fit at the
+    frame's final plate frame, started from the row that goes out and, where the track measured another value
+    there, from the track's. A frame explained less well than the others (KR_LOST_DROP under their median) is
+    fitted once more from the fits of the nearest frames of its own unbroken run of frames that count.
+    different: the fit explains the frame clearly better (KR_GUARD_GAIN) with a transform outside the limits
+               (KR_GUARD_DEG / _S / _PX). Such a frame takes the fitted row, unless a plate frame next to its
+               own explains it as well under the row that goes out: then time, not the transform, may be what
+               is off, and the frame is left as it is and reported. A frame that took the fitted row is
+               reported too when a plate frame next to its own then explains it clearly better
+               (KR_MOVE_MARGIN): its time was solved with the row that was off.
+    lost:      no fit explains the frame: it stays under the floor (ctx.floor), or KR_LOST_DROP under what the track
+               reached at that very frame. There is no measurement to hold the output against, so the frame is
+               reported. (A frame that merely matches less well than the others, as it already did for the
+               track, is measured: soft frames at one end of a zoom are no finding.)
+    A fit that is itself off (a noisy frame, a track that slipped for a frame) scores no better than the row
+    that goes out and changes nothing.
+    skip (n,) bool: frames no single plate frame explains (kr_blend_frames); they are not checked, nor are the
+    frames the user excluded (not in ctx.ok).
+    -> (rows, (n,) bool frames that took the fitted row, (n,) bool frames to report,
+        [(frame, degrees, relative scale, shift in edit widths, NCC gained)] of the frames found different)"""
+    n = len(rows)
+    path = np.asarray(path, float)
+    todo = ctx.ok & np.isfinite(path) & (path >= 0) & (path <= ctx.np_ - 0.5)
+    if skip is not None:
+        todo &= ~np.asarray(skip, bool)
+    fixed, flag, found = np.zeros(n, bool), np.zeros(n, bool), []
+    if not todo.any():
+        return rows, fixed, flag, found
+    q = np.clip(np.round(np.where(todo, path, 0)), 0, ctx.np_ - 1).astype(int)
+    s_out, s_fit, fit = np.full(n, -1.0), np.full(n, -1.0), rows.copy()
+
+    def off(a, b):
+        return abs(a[0] - b[0]) > KR_GUARD_DEG or abs(a[1] / b[1] - 1.0) > KR_GUARD_S or \
+            max(abs(a[2] - b[2]), abs(a[3] - b[3])) > KR_GUARD_PX
+
+    def measure(t, start):
+        v, p = kr_fit_pair(ctx.fr(t), ctx.Pb[q[t]], start, fl)
+        if v > s_fit[t]:
+            s_fit[t], fit[t] = v, p
+    for t in np.flatnonzero(todo):
+        ctx.poll()
+        s_out[t] = kr_pair_score(ctx.fr(t), ctx.Pb[q[t]], rows[t][None], fl)[0]
+        measure(t, rows[t])
+        own = np.array(trk['prm'][t], float)
+        own[0] += 360.0 * round((rows[t, 0] - own[0]) / 360.0)
+        if off(own, rows[t]):
+            measure(t, own)
+    good = todo & (s_fit >= float(np.median(s_fit[todo])) - KR_LOST_DROP)
+    for t in np.flatnonzero(todo & ~good):
+        for d in (-1, 1):
+            u = t + d
+            while 0 <= u < n and ctx.ok[u] and not good[u]:
+                u += d
+            if 0 <= u < n and ctx.ok[u]:
+                ctx.poll()
+                measure(t, fit[u])
+    out = rows.copy()
+    reached = np.asarray(trk['ncc'], float)
+    for t in np.flatnonzero(todo):
+        if s_fit[t] < max(ctx.floor, reached[t] - KR_LOST_DROP):
+            flag[t] = True
+        elif s_fit[t] > s_out[t] + KR_GUARD_GAIN and off(fit[t], rows[t]):
+            found.append((int(t), float(fit[t, 0] - rows[t, 0]), float(fit[t, 1] / rows[t, 1] - 1.0),
+                          float(np.abs(fit[t, 2:] - rows[t, 2:]).max()), float(s_fit[t] - s_out[t])))
+            near = [p for p in range(q[t] - KR_GUARD_WIN, q[t] + KR_GUARD_WIN + 1) if 0 <= p < ctx.np_ and p != q[t]]
+            if near and float(kr_plate_scores(ctx.fr(t), ctx.Pb[near], rows[t], fl).max()) >= s_fit[t] - KR_GUARD_GAIN:
+                flag[t] = True
+            else:
+                out[t], fixed[t] = fit[t], True
+                # the time of this frame was solved on a picture normalised with the row that was off: reported
+                # as well when, under the fitted row, a plate frame next to its own is clearly the better one
+                if near and float(kr_plate_scores(ctx.fr(t), ctx.Pb[near], fit[t], fl).max()) > s_fit[t] + KR_MOVE_MARGIN:
+                    flag[t] = True
+    return out, fixed, flag, found
+
+
+def kr_guard_curve(ctx, trk, curve, model):
+    """Keep picture-supported short turns from disappearing before the evidence gate.
+    Only frames whose measured angle differs from the smoothed curve are checked. The existing output guard
+    rejects unsupported fits and nearby-frame ambiguity. Changing the angle alone must improve the score,
+    and at least two adjacent frames must confirm it: a lone tracking spike is not a new rotation proposal.
+    The accepted curve uses per-frame keys; the final output guard still checks the solved result.
+    -> (curve, model, dict(fixed, flagged))"""
+    different = ctx.ok & (np.abs(kr_wrap(trk['prm'][:, 0] - curve)) > KR_GUARD_DEG)
+    different &= np.r_[False, different[:-1]] | np.r_[different[1:], False]
+    detail = dict(fixed=[], flagged=[])
+    if not different.any():
+        return curve, model, detail
+    rows = np.array(trk['prm'], float)
+    rows[:, 0] = curve
+    checked, fixed, flag, _ = kr_guard_output(ctx, trk['q'], rows, trk['fl'], trk, ~different)
+    supported = fixed & ~flag & (np.abs(kr_wrap(checked[:, 0] - curve)) > KR_GUARD_DEG)
+    for t in np.flatnonzero(supported):
+        ctx.poll()
+        pair = np.repeat(rows[t][None], 2, axis=0)
+        pair[1, 0] = checked[t, 0]
+        q = min(ctx.np_ - 1, max(0, int(round(float(trk['q'][t])))))
+        score = kr_pair_score(ctx.fr(t), ctx.Pb[q], pair, trk['fl'])
+        supported[t] = score[1] > score[0] + KR_GUARD_GAIN
+    adjacent = np.r_[False, supported[:-1]] | np.r_[supported[1:], False]
+    keep = supported & adjacent
+    detail.update(fixed=np.flatnonzero(keep).tolist(), flagged=np.flatnonzero(flag).tolist())
+    if keep.any():
+        # The key model fitted after losing these turns can spread their shoulders across other frames.
+        # Repair only the connected disagreement around a confirmed turn; keep smoothing elsewhere.
+        repaired = kr_repair_outliers(trk['prm'][:, 0], KR_ANG_STEP, ctx.ok)
+        affected = ctx.ok & (keep | (np.abs(repaired - curve) > KR_ANG_MED))
+        edges = np.flatnonzero(np.diff(np.r_[False, affected, False].astype(np.int8)))
+        curve = curve.copy()
+        for lo, hi in zip(edges[::2], edges[1::2]):
+            if keep[lo:hi].any():
+                curve[lo:hi] = repaired[lo:hi]
+        curve[keep] = checked[keep, 0]
+        model = dict(keys=None, kind=None, key_values=None)
+    return curve, model, detail
+
+
+def kr_own_path(ctx, rows, fl, around, pins=None, vmax=None):
+    """The rotation path's own smooth time path: plate index per edit frame minimising (1 - NCC under the fixed
+    per-frame transform) + KR_DP_ACC * |speed change|, speeds within +-vmax (the user's speed limit, else
+    KR_DP_VMAX; reverse included).
+    State = (plate index, speed into it). Holds and blends are not modelled. Only the plate frames within
+    KR_DP_PAD of the path `around` (the solver's or the track's) are looked at. Frames the user excluded
+    (not in ctx.ok) cost nothing at any plate frame: the path runs through them at the speed around them."""
+    ok = np.asarray(around, float)
+    ok = ok[np.isfinite(ok) & (ok >= 0)]
+    c0 = max(0, int(ok.min()) - KR_DP_PAD) if len(ok) else 0
+    c1 = min(ctx.np_, int(ok.max()) + KR_DP_PAD + 1) if len(ok) else ctx.np_
+    cost = np.stack([1.0 - kr_plate_scores(ctx.frc(t), ctx.Pb[c0:c1], rows[t], fl) if ctx.ok[t] else
+                     np.zeros(c1 - c0) for t in range(len(rows))])
+    E, P = cost.shape
+    c = cost.astype(np.float64)
+    for t, p in (pins or {}).items():
+        if 0 <= t < E and 0 <= p - c0 < P:
+            c[t] += 10.0
+            c[t, p - c0] -= 10.0
+    vm = int(max(1, min(KR_DP_VMAX if vmax is None else min(max(1, int(round(vmax))), 64), P - 1)))
+    vs = np.arange(-vm, vm + 1)
+    V = len(vs)
+    pen = KR_DP_ACC * np.abs(vs[:, None] - vs[None, :])
+    D = np.repeat(c[0][:, None], V, 1)
+    back = np.zeros((E, P, V), np.int16)
+    src = np.arange(P)[:, None] - vs[None, :]
+    ok = (src >= 0) & (src < P)
+    srcc = np.clip(src, 0, P - 1)
+    vi = np.arange(V)[None, :].repeat(P, 0)
+    for t in range(1, E):
+        ctx.poll()
+        tot = D[:, :, None] + pen[None]
+        bv = tot.argmin(1)
+        Mv = np.take_along_axis(tot, bv[:, None, :], 1)[:, 0, :]
+        D = np.where(ok, Mv[srcc, vi], np.inf) + c[t][:, None]
+        back[t] = bv[srcc, vi]
+    path = np.zeros(E, int)
+    p, v = np.unravel_index(int(D.argmin()), D.shape)
+    for t in range(E - 1, -1, -1):
+        path[t] = p
+        if t:
+            vp = back[t, p, v]
+            p, v = p - vs[v], vp
+    return path + c0
+
+
+KR_TIME_KEYS = ('path', 'frac', 'lookup', 'slow', 'blended', 'sub_spans', 'sub_diag', 'tnorm', 'near_hold', 'cuts',
+                'reversals', 'tc', 'tc_mismatch')
+
+
+def kr_held_frames(res):
+    """(E,) bool: edit frames whose timing the solver has evidence for beyond the picture match of one frame:
+    slow segments, sub-frame stretches (the only places the lookup leaves the integer path) and hold spans
+    confirmed by timecode or a pin, with one frame of margin. The rotation path never touches the solver's
+    timing there. A hold the solver only suspects, a frame it merely repeats or a single frame it flags as a
+    blend without a segment is not held: there the picture decides (kr_choose_path)."""
+    n = len(res['path'])
+    held = np.zeros(n, bool)
+    spans = [(sp[0], sp[1]) for sp in list(res.get('slow') or []) + list(res.get('sub_spans') or [])
+             if isinstance(sp, (tuple, list))]
+    spans += [(sp['t0'], sp['t1']) for sp in (res.get('near_hold') or [])
+              if isinstance(sp, dict) and (sp.get('tc') or sp.get('pinned'))]
+    for t0, t1 in spans:
+        held[max(0, int(t0)):int(t1) + 1] = True
+    return held | np.r_[held[1:], False] | np.r_[False, held[:-1]]
+
+
+def kr_roughness(path, a, b):
+    """How far the frames a..b of a path lie from the straight line through the frames next to them (up to
+    KR_SMOOTH_CTX on either side): summed plate frames. Second differences would call the rounding of a
+    non-integer speed (1, 2, 1, 2 ...) rough; against a line through the neighbours both roundings are equal."""
+    x = np.asarray(path, float)
+    idx = [t for t in list(range(a - KR_SMOOTH_CTX, a)) + list(range(b + 1, b + 1 + KR_SMOOTH_CTX)) if 0 <= t < len(x)]
+    if len(idx) < 2:
+        return 0.0
+    k, c = np.polyfit(idx, x[idx], 1)
+    run = np.arange(a, b + 1)
+    return float(np.abs(x[run] - (k * run + c)).sum())
+
+
+def kr_choose_path(ctx, cand, own, plain, fl, mode, pins=None, track=None, use=None):
+    """Final timing of a solve of the normalised edit (cand). Three paths are scored frame by frame under the
+    same fixed per-frame transforms: the solver's, the rotation path's own smooth time path and the unrotated
+    solve's path. The score of one frame under a fixed transform is a weak judge (a neighbouring plate frame
+    can score higher by more than any sensible margin), so the solver's path is the default and its structure
+    is kept:
+      base   the solver's path. The own path only when the solver itself reports that it cannot tell the
+             plate frames apart (ambiguous frames above CONF_AMB_MAX) and the own path explains the frames
+             as well (summed NCC within KR_FRAME_MARGIN): there the smooth path is the better guess than the
+             solver's repeats and skips. Under 'auto' the unrotated path when the base does not beat it by
+             KR_PATH_MARGIN (mean), so that 'auto' does not end worse than the option being off,
+      then   a run of frames, or one frame of it, moves to another of the paths when that one explains it
+             as well (summed NCC within KR_FRAME_MARGIN) and is clearly the smoother of the two there
+             (kr_roughness, KR_SMOOTH_GAIN): resampling to the normalised edit costs the solver a little
+             sharpness, and it then skips or wanders by a frame; a single frame also moves where the other
+             path scores KR_MOVE_MARGIN higher. No such move may make the path repeat a plate frame it does
+             not repeat. Back to the solver's own frame, from another base, KR_FRAME_MARGIN is enough.
+    Frames the solver repeats (a hold or a repeated frame, with the frame on either side) stay while the
+    solver's path takes part and is not ambiguous, unless a complete run of the own path joins the same
+    endpoints and improves every changed frame, including one by KR_MOVE_MARGIN. This lets picture evidence
+    recover a hard turn rounded into a short hold by the solver's speed-change penalty.
+    With pins (timecode, user pins) only the paths that agree with the most pins take part (one pin short of
+    that still takes part when there are four or more), frames whose pin the path already meets do not move,
+    and the tracker's own plate frames (track) join the frame-by-frame step:
+    pins anchor them, and a solve that left the pins is not trusted over them.
+    Frames in kr_held_frames keep the solver's values whatever the base, so its slow segments and sub-frame
+    lookup stay; pinned frames the solver kept stay too (both only while the solver's path is one of the paths
+    taking part). When the outcome is the unrotated path itself, both results count plate frames from the same
+    first frame and the solver found no slow segment or sub-frame stretch the unrotated solve lacks, the timing
+    of the unrotated result is used as it is (KR_TIME_KEYS).
+    use (n,) bool: the frames that count. The others (excluded by the user) take no part in any comparison and
+    keep what the solver filled in.
+    -> dict(base, moved (frames that differ from the solver's path), plain_timing)"""
+    res, solved = cand['res'], cand['path']
+    n = len(solved)
+    use = np.ones(n, bool) if use is None else use
+    paths = dict(solve=solved, own=np.asarray(own, float))
+    if plain is not None:
+        paths['plain'] = np.asarray(plain['path'], float)
+    fs = dict((k, kr_fixed_scores(ctx, q, cand['rows'], fl)) for k, q in paths.items())
+    pins = dict((t, q) for t, q in (pins or {}).items() if 0 <= t < n)
+    ok = set(paths)
+    if pins:
+        meet = dict((k, float(np.mean([abs(q[t] - p) < 0.5 for t, p in pins.items()]))) for k, q in paths.items())
+        tol = 1.0 / len(pins) if len(pins) >= 4 else 0.0  # one pin of several does not rule a path out
+        ok = set(k for k in paths if meet[k] >= max(meet.values()) - tol - 1e-9)
+    weak = float((res.get('confidence') or {}).get('amb') or 0.0) > CONF_AMB_MAX
+    base = 'solve' if 'solve' in ok else None
+    if 'own' in ok and (base is None or (weak and fs['own'].sum() >= fs[base].sum() - KR_FRAME_MARGIN)):
+        base = 'own'
+    if 'plain' in ok and (base is None or (mode == 'auto' and
+                                           fs[base][use].mean() <= fs['plain'][use].mean() + KR_PATH_MARGIN)):
+        base = 'plain'
+    path, cur = paths[base].copy(), fs[base].copy()
+    if pins and track is not None:
+        paths['track'] = np.asarray(track, float)
+        fs['track'] = kr_fixed_scores(ctx, paths['track'], cand['rows'], fl)
+        ok.add('track')
+    fixed = ~use
+    for t, p in pins.items():
+        if abs(path[t] - p) < 0.5:
+            fixed[t] = True
+    anchored = fixed | kr_held_frames(res)
+    if 'solve' in ok and not weak:
+        rep = np.r_[False, np.abs(np.diff(solved)) < 0.5]
+        rep = rep | np.r_[rep[1:], False]
+        fixed |= rep | np.r_[rep[1:], False] | np.r_[False, rep[:-1]]
+
+    def repeats(a, b, other):
+        """Would the path repeat more plate frames around its frames a..b with those taken from `other`?"""
+        trial = path.copy()
+        trial[a:b + 1] = other[a:b + 1]
+        lo, hi = max(0, a - 1), min(n, b + 2)
+        return np.sum(np.abs(np.diff(trial[lo:hi])) < 0.5) > np.sum(np.abs(np.diff(path[lo:hi])) < 0.5)
+
+    def smoother(a, b, other):
+        """Is the path clearly smoother with its frames a..b taken from `other`?"""
+        trial = path.copy()
+        trial[a:b + 1] = other[a:b + 1]
+        return kr_roughness(trial, a, b) < kr_roughness(path, a, b) - KR_SMOOTH_GAIN
+    if base == 'solve' and 'own' in ok and not weak:
+        other = paths['own']
+        # A repeat inferred by the smooth solver is not an anchor. Compare the whole competing run before
+        # the repeat guard hides it; changing only its strongest frame would create a new discontinuity.
+        for a, b in _nh_runs(np.abs(other - path) > 0.5):
+            if a == 0 or b == n - 1 or b <= a or anchored[a:b + 1].any():
+                continue
+            gain = fs['own'][a:b + 1] - cur[a:b + 1]
+            if fixed[a:b + 1].any() and np.all(gain > 0) and gain.max() > KR_MOVE_MARGIN and \
+                    not repeats(a, b, other):
+                path[a:b + 1], cur[a:b + 1] = other[a:b + 1], fs['own'][a:b + 1]
+    for k in ('solve', 'own', 'plain', 'track'):
+        if k == base or k not in ok:
+            continue
+        differ = (np.abs(paths[k] - path) > 0.5) & ~fixed & (fs[k] > -1.0)
+        t = 0
+        while t < n:
+            if not differ[t]:
+                t += 1
+                continue
+            a = t
+            while t + 1 < n and differ[t + 1]:
+                t += 1
+            b, t = t, t + 1
+            if fs[k][a:b + 1].sum() >= cur[a:b + 1].sum() - KR_FRAME_MARGIN and smoother(a, b, paths[k]) and \
+                    not repeats(a, b, paths[k]):
+                path[a:b + 1], cur[a:b + 1] = paths[k][a:b + 1], fs[k][a:b + 1]
+                continue
+            for u in range(a, b + 1):
+                if k == 'solve':  # back to the solver's own frame: the small margin is enough
+                    if fs[k][u] > cur[u] + KR_FRAME_MARGIN:
+                        path[u], cur[u] = paths[k][u], fs[k][u]
+                elif not repeats(u, u, paths[k]) and (
+                        fs[k][u] > cur[u] + KR_MOVE_MARGIN or
+                        (fs[k][u] >= cur[u] - KR_FRAME_MARGIN and smoother(u, u, paths[k]))):
+                    path[u], cur[u] = paths[k][u], fs[k][u]
+    if 'solve' in ok:
+        keep = kr_held_frames(res)
+        for t, p in pins.items():
+            if abs(solved[t] - p) < 0.5:
+                keep[t] = True
+        path[keep], cur[keep] = solved[keep], fs['solve'][keep]
+    path[~use] = solved[~use]
+    out = dict(base=base, moved=int(np.sum(np.abs(path - solved) > 0.5)), plain_timing=False)
+    if base == 'plain' and np.array_equal(path[use], paths['plain'][use]) and \
+            cand['shift'] == plain.get('kr_shift', 0) and \
+            len(res.get('slow') or []) <= len(plain.get('slow') or []) and \
+            len(res.get('sub_spans') or []) <= len(plain.get('sub_spans') or []):
+        src = plain.get('kr_source', plain)
+        for key in KR_TIME_KEYS:
+            if key in src:
+                res[key] = src[key]
+        out['plain_timing'] = True
+    elif out['moved']:
+        idx = np.where(np.abs(path - solved) > 0.5)[0]
+        for key in ('path', 'frac', 'lookup'):
+            if res.get(key) is not None:
+                arr = np.array(res[key])
+                arr[idx] = (np.round(path[idx]) - cand['shift']).astype(arr.dtype)
+                res[key] = arr
+    cand.update(path=path, score=float(cur[use].mean()))
+    return out
+
+
+def kr_confirm_burn(ctx, trk, rows, cand):
+    """Overlay candidates (KeyrotCtx.burn) checked against the track: an upright burn-in does not follow the
+    plate, so the edit differs from the plate warped by the track there in every frame; picture the overlay
+    detection mistook for one does not. -> the confirmed part of `cand` (HxW bool)"""
+    He, We = ctx.E.shape[1:]
+    yy, xx = np.mgrid[0:He, 0:We]
+
+    class Grid(object):
+        qx = (xx.ravel() - (We - 1) * 0.5).astype(np.float64)
+        qy = (yy.ravel() - (He - 1) * 0.5).astype(np.float64)
+    Grid.We = float(We)
+    diff, count = np.zeros(He * We), np.zeros(He * We)
+    use = np.where(ctx.ok)[0]
+    for t in sorted(set(int(use[int(round(x))]) for x in np.linspace(0, len(use) - 1, min(len(use), 8)))):
+        Pb = ctx.Pb[int(trk['q'][t])]
+        xp, yp = _kr_plate_xy(Grid, rows[t][None], trk['fl'], Pb.shape[0], Pb.shape[1])
+        Wd, valid = bilinear(Pb, xp[0], yp[0])
+        e = rank_rows(blur121(np.asarray(ctx.E[t], np.float32)).reshape(1, -1))[0]
+        diff += np.where(valid, np.abs(e - rank_rows(Wd[None])[0]), 0.0)
+        count += valid
+    D = blur121((diff / np.maximum(count, 1)).reshape(He, We))
+    rest = D[~cand & (count.reshape(He, We) > 0)]
+    return cand & (D > max(0.3, 4.0 * (float(np.median(rest)) if rest.size else 0.0)))
+
+
+def kr_bicubic(img, xq, yq):
+    """Catmull-Rom sampling of one (H, W) image. Bilinear sampling softens the resampled frames, and frames
+    softened by different amounts read as frame blends to the slow-motion detection.
+    -> (values clipped at 0, valid)"""
+    H, W = img.shape
+    valid = (xq >= 0) & (xq <= W - 1) & (yq >= 0) & (yq <= H - 1)
+    x0 = np.floor(xq).astype(np.int64)
+    y0 = np.floor(yq).astype(np.int64)
+
+    def weights(f):
+        return (((2.0 - f) * f - 1.0) * f * 0.5, ((3.0 * f - 5.0) * f * f + 2.0) * 0.5,
+                ((4.0 - 3.0 * f) * f + 1.0) * f * 0.5, (f - 1.0) * f * f * 0.5)
+
+    wx, wy = weights((xq - x0).astype(np.float32)), weights((yq - y0).astype(np.float32))
+    out = np.zeros(xq.shape, np.float32)
+    for j in range(4):
+        yy = np.clip(y0 + j - 1, 0, H - 1)
+        row = np.zeros(xq.shape, np.float32)
+        for i in range(4):
+            row += img[yy, np.clip(x0 + i - 1, 0, W - 1)] * wx[i]
+        out += row * wy[j]
+    return np.maximum(out, 0.0), valid
+
+
+def _kr_norm_grid(shape, row, ref):
+    """Real edit pixel positions (x, y) of the normalised frame's pixels for one frame's (angle, s, tx, ty)."""
+    He, We = shape
+    u, v = np.meshgrid((np.arange(We) + 0.5) / We - 0.5, (np.arange(He) + 0.5) / We - He / (2.0 * We))
+    k = row[1] / ref['s']
+    dx = k * (u - ref['tx']) + row[2]  # de-rotated position in this frame (edit widths)
+    dy = k * (v - ref['ty']) + row[3]
+    a = math.radians(float(row[0]))
+    c, sn = math.cos(a), math.sin(a)
+    return (((c * dx + sn * dy) * We + (We - 1) * 0.5).astype(np.float32),
+            ((-sn * dx + c * dy) * We + (He - 1) * 0.5).astype(np.float32))
+
+
+def kr_normalize_edit(E, curve, opt, exclude=None, use=None, poll=None):
+    """Resample every edit frame to ONE static optical: rotation, scale change and shift of the track undone.
+    The reference optical is the tightest scale (so no frame is shrunk) and the median shift.
+    exclude (HxW bool, real edit space): upright burn-ins / overlays. They land somewhere else in every
+    normalised frame, so every place one of them reaches leaves the common region.
+    use (n,) bool: the frames that count. The others are resampled like the rest (with the transform bridged to
+    them), but neither the reference optical nor the common region looks at them.
+    -> (edit stack, common valid region, reference dict(s, tx, ty))"""
+    n, He, We = E.shape
+    ou = opt if use is None else opt[use]
+    ref = dict(s=float(np.max(ou[:, 0])), tx=float(np.median(ou[:, 1])), ty=float(np.median(ou[:, 2])))
+    out = np.empty((n, He, We), np.float32)
+    region = np.ones((He, We), bool)
+    burn = None if exclude is None or not exclude.any() else blur121(exclude.astype(np.float32))
+    for t in range(n):
+        if poll is not None:
+            poll()
+        xq, yq = _kr_norm_grid((He, We), (curve[t], opt[t, 0], opt[t, 1], opt[t, 2]), ref)
+        img, ok = kr_bicubic(np.asarray(E[t], np.float32), xq, yq)
+        out[t] = np.where(ok, img, 0.0)
+        if use is not None and not use[t]:
+            continue
+        region &= ok
+        if burn is not None:
+            region &= ~(bilinear(burn, np.clip(xq, 0, We - 1), np.clip(yq, 0, He - 1))[0] > 0.01)
+    return out, region, ref
+
+
+def kr_denormalize_mask(mask, rows, ref):
+    """A mask of the normalised edit taken back to the real edit frame: a pixel stays when it lies inside the
+    mask in every sampled frame (the masks only describe which picture area was matched)."""
+    He, We = mask.shape
+    yy, xx = np.mgrid[0:He, 0:We]
+    px, py = (xx - (We - 1) * 0.5) / We, (yy - (He - 1) * 0.5) / We
+    out = np.ones((He, We), bool)
+    src = mask.astype(np.float32)
+    for t in sorted(set(int(round(x)) for x in np.linspace(0, len(rows) - 1, min(len(rows), 9)))):
+        a = math.radians(float(rows[t, 0]))
+        c, sn = math.cos(a), math.sin(a)
+        dx, dy = c * px - sn * py, sn * px + c * py  # real edit pixel -> de-rotated edit position
+        k = rows[t, 1] / ref['s']
+        u, v = (dx - rows[t, 2]) / k + ref['tx'], (dy - rows[t, 3]) / k + ref['ty']
+        val, ok = bilinear(src, ((u + 0.5) * We - 0.5).astype(np.float32),
+                           ((v + He / (2.0 * We)) * We - 0.5).astype(np.float32))
+        out &= ok & (val > 0.999)
+    return out
+
+
+def kr_part_masks(shape):
+    """Four ways to cut a frame into two parts that share no pixel: left / right, top / bottom, the middle / the
+    rim (equal areas) and a 4 x 4 checkerboard. -> [(HxW bool, HxW bool)]"""
+    H, W = shape
+    yy, xx = np.mgrid[0:H, 0:W]
+    r = np.hypot(xx - (W - 1) * 0.5, yy - (H - 1) * 0.5)
+    mid = r <= np.sort(r.ravel())[r.size // 2]
+    chk = (xx * 4 // W + yy * 4 // H) % 2 == 0
+    return [(xx * 2 < W, xx * 2 >= W), (yy * 2 < H, yy * 2 >= H), (mid, ~mid), (chk, ~chk)]
+
+
+def kr_parts_differ(ctx, trk, curve, detail=None):
+    """By how many degrees do the parts of the frame differ on the rotation of a track? A rotation of the whole
+    frame is one angle in every part of it. A fit that follows something else (the foreground of another take,
+    a gain that moves across the picture, an occlusion) is a compromise between parts that each ask for
+    another angle, and the score of the whole frame does not show it.
+    On KR_PART_FRAMES frames spread over the frames turned by half the largest angle or more, the frame is cut
+    in two, four ways (kr_part_masks), and each part fitted on its own at the track's plate frame: the angle
+    alone, from the track's fit of that frame, scale and shift held (a part that slides against the other
+    shows as an angle that way, at the lever of half a frame). The answer is the median difference between
+    the two parts over every frame and cut. (One cut alone is noisier on a rotation and can miss a compromise:
+    top / bottom differs most on real rotations, and the halves of a compromise may agree on one cut.)
+    A part with too little picture left (bars, a burn-in) is not asked. When detail is supplied it also gets
+    parts_peak: the largest temporal median of a single cut. Pooling all cuts can hide a persistent spatial
+    conflict when the other cuts contain the same mixture on both sides. This separate measure can warn
+    about that conflict without changing the pooled measure used to accept or reject the rotation.
+    -> degrees, or None when nothing could be asked"""
+    ok = np.where(ctx.ok)[0]
+    turned = np.abs(kr_wrap(curve))
+    big = ok[turned[ok] >= max(KR_MIN_DEG, 0.5 * float(turned[ok].max()))] if len(ok) else ok
+    if not len(big):
+        return None
+    pick = big[np.unique(np.round(np.linspace(0, len(big) - 1, min(KR_PART_FRAMES, len(big)))).astype(int))]
+    cuts = kr_part_masks(ctx.E.shape[1:])
+    diff = []
+    per_cut = [[] for _ in cuts]
+    for t in pick:
+        q = min(ctx.np_ - 1, max(0, int(round(float(trk['q'][t])))))
+        whole = len(ctx.fr(t).vals)
+        for cut, pair in enumerate(cuts):
+            ctx.poll()
+            got = []
+            for part in pair:
+                fr = KeyrotFrame(ctx.E[t], 2, ~part if ctx.exclude is None else (~part | ctx.exclude))
+                if len(fr.vals) > 0.75 * whole:  # too little picture in this part: the frame came back whole
+                    break
+                got.append(float(kr_fit_pair(fr, ctx.Pb[q], trk['prm'][t], trk['fl'], free=(1, 0, 0, 0))[1][0]))
+            if len(got) == 2:
+                delta = abs(float(kr_wrap(got[0] - got[1])))
+                diff.append(delta)
+                per_cut[cut].append(delta)
+    if detail is not None:
+        persistent = [float(np.median(values)) for values in per_cut if len(values) >= KR_PART_HITS]
+        detail['parts_peak'] = max(persistent) if persistent else None
+    return float(np.median(diff)) if diff else None
+
+
+def kr_parts_agree(ev, mode):
+    """Do the parts of the frame see the rotation of the curve (kr_parts_differ, ev['parts'])? Under 'auto' the
+    rotation has to be confirmed: the parts may differ by KR_PART_SHARE of its largest angle (a rotation of a
+    degree whose parts are half a degree apart is not measured), KR_PART_DEG[0] at most. Under 'on' the user
+    says the edit is rotated and the parts only must not contradict it: KR_PART_DEG[1]. Not measured is not
+    confirmed."""
+    parts = ev.get('parts')
+    if parts is None:
+        return False
+    return bool(parts <= (KR_PART_DEG[1] if mode == 'on' else min(KR_PART_DEG[0], KR_PART_SHARE * ev['max_deg'])))
+
+
+def kr_evidence(ctx, plain, trk, curve, rows):
+    """Is the curve a real rotation? -> dict(max_deg, ncc_rot, gain, share, turned, s_trk, seed)
+    (keyrot_run adds parts = kr_parts_differ where the evidence rule asks for it)
+    gain = track explanation minus the best unrotated explanation of the same frames (the unrotated path with its
+    optical, and the track's own pairs with the angle forced to 0), on the frames turned by a degree or more
+    (`turned` of them; on every frame when they are fewer than KR_GAIN_FRAMES).
+    share = the frames turned by KR_MIN_DEG or more; s_trk = mean score of the track under its own rows;
+    seed = the level of the track's start states (what a fit reaches on this media).
+    How far a frame is turned is asked on the circle (a whole turn is no rotation), and only the frames that
+    count (ctx.ok) are evidence."""
+    n = len(curve)
+    s_trk = kr_fixed_scores(ctx, trk['q'], rows, trk['fl'])
+    zero = rows.copy()
+    zero[:, 0] = 0.0
+    s_zero = kr_fixed_scores(ctx, trk['q'], zero, trk['fl'])
+    if plain is not None:
+        o = plain.get('optical') or {}
+        prow = np.tile([0.0, float(o.get('s') or 1.0), float(o.get('tx', 0.0)), float(o.get('ty', 0.0))], (n, 1))
+        s_zero = np.maximum(s_zero, kr_fixed_scores(ctx, plain['path'], prow, bool(o.get('flop'))))
+    ok, turned = ctx.ok, np.abs(kr_wrap(curve))
+    big = (turned >= 1.0) & ok
+    sel = big if big.sum() >= KR_GAIN_FRAMES else ok
+    ev = dict(max_deg=float(np.max(turned[ok])), ncc_rot=float(np.median(s_trk[ok])),
+              gain=float(np.mean(s_trk[sel] - s_zero[sel])), share=float(np.mean(turned[ok] >= KR_MIN_DEG)),
+              turned=int(big.sum()), s_trk=float(np.mean(s_trk[ok])), seed=float(trk.get('seed', 1.0)))
+    return ev
+
+
+def kr_is_rotation(ev, keys, mode):
+    """Evidence rule on kr_evidence's numbers. 'on' (the user says the edit is rotated) needs no evidence: any
+    curve that leaves +-KR_MIN_DEG counts. That holds where a fit is precise (start states at KR_STRONG_NCC or
+    more); on media with a low ceiling the measured curve leaves +-KR_MIN_DEG by noise alone, so there the
+    curve must at least gain KR_GAIN_LO over no rotation. 'auto' takes a clear gain on its own, and a small gain only from a
+    track that explains the frames very well, turns a fair share of them and follows a key model (measured
+    noise does not). A rotation on a short stretch of the edit (the head or the tail of a shot, the rest still)
+    turns no fair share of the frames and its gain, a mean over a ramp that starts at a degree, stays under
+    KR_GAIN_HI: from a track that explains the frames very well a gain of KR_GAIN_MID measured on the turned
+    frames alone (KR_GAIN_FRAMES of them at least) is evidence however few they are.
+    "Very well" is KR_STRONG_NCC, or, on media whose start states (the best fit found for single frames) do
+    not get that far, as well as they do (within KR_ENGINE_FAIL): a slow, small rotation on media with a low
+    ceiling gains less than KR_GAIN_HI and would never be strong on a fixed scale.
+    How well the frames are explained at all is asked of the track before this rule (keyrot_run), against what
+    its media allows. The score under the modelled rows is not asked again for a fixed level: it is low on
+    media with a low ceiling, and lower still where a reposition drifts (the rows hold the anchor static),
+    and the gain compares like with like either way.
+    A score that is good for its media is not a fit that is right: a plate that is another take, a zoom out of
+    the unrotated solve's reach or a picture change that is no transform leave tracks that explain the frames
+    as well as the media allows and gain over no rotation, by a little or by a lot. Under KR_STRONG_NCC (the
+    rows under 'auto', the start states under 'on') the rotation therefore has to be the same in the parts of
+    the frame (kr_parts_agree on ev['parts'], which keyrot_run measures); without that measurement such a
+    curve is no rotation. And under 'auto' the smallest gain taken from such rows is KR_GAIN_MID, not
+    KR_GAIN_LO: the tracks of another take gain up to 0.01 on curves of a degree or two that a key model
+    follows, and now and then their parts agree; neither the gain nor the parts tell those from a rotation
+    of one degree on media with a low ceiling, which 'auto' therefore leaves to 'on'. -> bool"""
+    if ev['max_deg'] < KR_MIN_DEG:
+        return False
+    if mode == 'on':
+        return bool(ev.get('seed', 1.0) >= KR_STRONG_NCC or (ev['gain'] >= KR_GAIN_LO and kr_parts_agree(ev, mode)))
+    low = ev['ncc_rot'] < KR_STRONG_NCC
+    if low and not kr_parts_agree(ev, mode):
+        return False
+    return kr_gain_is_evidence(ev, keys, KR_GAIN_MID if low else KR_GAIN_LO)
+
+
+def kr_gain_is_evidence(ev, keys, small):
+    """The gain part of the 'auto' rule (kr_is_rotation), with `small` the smallest gain taken from a strong,
+    structured track. -> bool"""
+    strong = ev['ncc_rot'] >= min(KR_STRONG_NCC, ev.get('seed', 1.0) - KR_ENGINE_FAIL)
+    return bool(ev['gain'] >= KR_GAIN_HI or
+                (strong and ev['share'] >= KR_STRONG_SHARE and keys is not None and ev['gain'] >= small) or
+                (strong and ev.get('turned', 0) >= KR_GAIN_FRAMES and ev['gain'] >= KR_GAIN_MID))
+
+
+def kr_rotation_zone(ev, keys, mode):
+    """Where the evidence of a track stands. Every line of the rule trades rotations it misses against
+    unrotated edits it turns, so between "a rotation" and "no rotation" lies a zone where the rotation goes
+    out and the result is flagged for review, and no outcome that had evidence against it goes out unflagged.
+    -> (zone, warning or None)
+      'clear'   kr_is_rotation passes, neither pooled nor persistent single-cut disagreement exceeds KR_PART_FAR and gain is at least
+                KR_GAIN_LO: the rotation goes out as it is.
+      'weak'    kr_is_rotation passes but measured parts exceed KR_PART_FAR, or otherwise gain is below
+                KR_GAIN_LO: keep the rotation attached and warn about the parts or gain, respectively.
+                Also, the gain speaks for a rotation (the rule passes with the parts of the frame not asked and the
+                small gain KR_GAIN_LO; under 'on': a gain of KR_GAIN_LO) and what backs it is thin: the parts
+                differ by more than kr_parts_agree allows but by no more than KR_PART_FAR (bars, a part of the
+                frame that is other material and an occlusion do that to a real rotation), they could not be
+                asked, or the gain is under KR_GAIN_MID. The rotation goes out with a warning.
+      'apart'   the same gain, and the parts are more than KR_PART_FAR apart: no rotation of the whole frame.
+                No rotation goes out; the result is flagged.
+      'hint'    'auto' only: a gain of KR_GAIN_LO or more that the rule does not take (a track that is not
+                strong, a curve no key model follows). No rotation goes out; the result is flagged.
+      'none'    nothing speaks for a rotation: the unrotated result, unflagged."""
+    if ev['max_deg'] < KR_MIN_DEG:
+        return 'none', None
+    if kr_is_rotation(ev, keys, mode):
+        if any(ev.get(key) is not None and ev[key] > KR_PART_FAR for key in ('parts', 'parts_peak')):
+            return 'weak', KR_WARN_WEAK_PARTS
+        if ev['gain'] < KR_GAIN_LO:
+            return 'weak', KR_WARN_WEAK_GAIN
+        return 'clear', None
+    if mode == 'on':
+        claimed = ev['gain'] >= KR_GAIN_LO
+    else:
+        claimed = kr_gain_is_evidence(ev, keys, KR_GAIN_LO)
+    if not claimed:
+        return ('hint', KR_WARN_HINT) if mode != 'on' and ev['gain'] >= KR_GAIN_LO else ('none', None)
+    parts = ev.get('parts')
+    if parts is None:
+        return 'weak', KR_WARN_WEAK_UNASKED
+    if parts > KR_PART_FAR:
+        return 'apart', KR_WARN_APART
+    return 'weak', KR_WARN_WEAK_GAIN if kr_parts_agree(ev, mode) else KR_WARN_WEAK_PARTS
+
+
+def keyrot_attach(res, rows, ref, fl, model, mode, ev, rescue=None):
+    """Attach the per-frame rotation to a result solved on the normalised edit.
+    rows (n,4): angle, s, tx, ty per frame in the real edit. model: dict(keys, kind, key_values) of the angle,
+    with key_frames when the keys do not sit at kr_key_frames (frames the output check changed).
+    A curve that does not move stays a static optical
+    (optical['rot'] = the angle); otherwise res['track'] carries the per-frame values (animated, with 'rot') and
+    optical the medians (optical['rot'] = the largest angle, a marker for code that only asks whether the
+    result is rotated). Masks go back to the real edit frame; the region that only described the normalised
+    frame is not reported as a user region."""
+    ang = rows[:, 0]
+    const = float(np.ptp(ang)) < 0.02
+    still = const and float(np.ptp(rows[:, 1])) < 1e-4 * float(np.median(rows[:, 1])) and \
+        float(max(np.ptp(rows[:, 2]), np.ptp(rows[:, 3]))) < 1e-4
+    peak = float(ang[int(np.argmax(np.abs(ang)))])
+    o = dict(res['optical'], s=float(np.median(rows[:, 1])), tx=float(np.median(rows[:, 2])),
+             ty=float(np.median(rows[:, 3])), flop=bool(fl), rot=float(np.median(ang)) if const else peak)
+    o.pop('note', None)
+    res['optical'] = o
+    trk = res.get('track')
+    if still:
+        if trk is not None:
+            res['track'] = dict(trk, rot=o['rot'])
+    else:
+        res['track'] = dict(trk or {}, animated=True, flop=bool(fl), s=rows[:, 1].copy(), tx=rows[:, 2].copy(),
+                            ty=rows[:, 3].copy(), rot=ang.copy())
+    K = model.get('keys')
+    res['rotation'] = dict(mode=mode, angles=ang.copy(), const=const, keys=K, kind=model.get('kind'),
+                           key_frames=None if K is None else list(model.get('key_frames') or kr_key_frames(len(ang), K)),
+                           key_values=None if K is None else [float(x) for x in model['key_values']],
+                           score=ev['ncc_rot'], score0=ev['ncc_rot'] - ev['gain'], gain=ev['gain'], rescue=rescue)
+    if ref is None:  # not solved on a normalised edit: masks are the edit's own
+        return res
+    for key in ('mask', 'region'):
+        m = res.get(key)
+        if isinstance(m, np.ndarray) and m.dtype == np.bool_ and m.ndim == 2:
+            res[key] = kr_denormalize_mask(m, rows, ref)
+    res['manual_region'] = None
+    if res.get('region_source') == 'manual':
+        res['region'] = None
+    res['region_source'] = 'auto'
+    return res
+
+
+def rotation_text(res):
+    """'5.0°' for a constant rotation, '0.0° → 12.0° (N keys)' for a keyed one; '' without rotation."""
+    rot = (res or {}).get('rotation')
+    if not rot:
+        return ''
+    ang = np.round(np.asarray(rot['angles'], float), 1) + 0.0  # + 0.0: no '-0.0'
+    if rot['const']:
+        return '%.1f°' % float(np.median(ang))
+    K = rot.get('keys')
+    return '%.1f° → %.1f° (%s)' % (float(ang[0]), float(ang[-1]),
+                                   (_t('키 %d개', '%d keys') % K) if K else _t('프레임별', 'per frame'))
+
+
+def keyrot_run(ctx, plain, solve_norm, mode, tc=None, flops=(False, True), log=print, progress=None,
+               checked=False, diag=None, max_speed=None, soft=None):
+    """The rotation path for one edit / plate pair (see the section comment).
+    ctx: KeyrotCtx over the edit and the plate thumbnails. plain: the result of the solve without rotation
+    (path in ctx plate indices; frames outside are ignored) or None. tc: {edit frame: plate index} pins.
+    solve_norm(N, region, init, step, track) -> (result, shift, token) or None: the unchanged solve of a
+    normalised edit N inside `region`, handed the optical `init` when that is not None, with the solver's own
+    optical animation only when `track`; result['path'] + shift are ctx plate indices; token is returned with
+    the chosen result. progress(fraction 0..1) reports the stages.
+    checked: the caller already ran keyrot_precheck and a rotation is suspected.
+    max_speed: the user's speed limit (plate frames per edit frame) for the own time path.
+    soft: the edit frames of `tc` whose pin is a timecode reading (not a user pin). The solver checks those
+          against the picture and may reject one (a misread); a pin it rejected is not forced on the own time
+          path or the final path either.
+    diag: a dict that receives the candidate paths (measurement tools).
+    -> (result or None, token, info). None = keep the unrotated result; info['why'] says why and
+       info['failed'] is set when the track itself failed."""
+    import time
+    info = dict(times={}, mode=mode)
+    T = info['times']
+    n = ctx.n
+    ctx.soft = set(soft or ())
+
+    top = [0.0]
+
+    def stage(frac, poll=True):
+        top[0] = max(top[0], frac)  # the bar never runs backwards
+        if progress is not None:
+            progress(top[0])
+        if poll:
+            ctx.poll()
+
+    def keep(why, failed=False):
+        info.update(why=why, failed=failed)
+        return None, None, info
+
+    def level(track):
+        return float(np.median(track['ncc'][ctx.ok]))
+
+    def usable(track):
+        """A track explains the frames when its level reaches KR_MIN_NCC, or, on media whose start states (each
+        the best fit found for its frame) do not get that far themselves, what kr_fits_well asks of that media."""
+        return track is not None and level(track) >= kr_fits_well(track['seed'], KR_MIN_NCC, ctx.floor)
+
+    def guarded(res, path, rows, model):
+        """The rows and the key model that go out with `res` after kr_guard_output; frames it could not confirm
+        are named in a warning on the result (counted from 1, as ranges)."""
+        t0 = time.time()
+        skip = kr_blend_frames(res)
+        valid = res.get('E_valid')
+        if valid is not None and len(valid) == n:
+            skip = skip | ~np.asarray(valid, bool)
+        rows, fixed, flag, found = kr_guard_output(ctx, path, rows, fl, trk, skip)
+        # A skipped output check is not confirmation of the interpolated transform.
+        # Name unmeasured output frames, but respect explicit user exclusions.
+        output_path = np.asarray(path, float)
+        unchecked = skip | ~np.isfinite(output_path) | (output_path < 0) | (output_path > ctx.np_ - 0.5)
+        flag = flag | (ctx.ok & unchecked)
+        T['guard'] = time.time() - t0
+        info['guard'] = dict(fixed=np.flatnonzero(fixed).tolist(), flagged=np.flatnonzero(flag).tolist(), found=found)
+        if fixed.any():
+            K = model.get('keys')
+            if K and model.get('kind') == 'linear':
+                # straight pieces stay straight pieces: a changed frame gets a key of its own, and so do the
+                # frames next to it, which keep the value the key model gave them
+                at = set(kr_key_frames(n, K))
+                for t in np.flatnonzero(fixed):
+                    at.update(u for u in (t - 1, t, t + 1) if 0 <= u < n)
+                at = sorted(at)
+                model = dict(keys=len(at), kind='linear', key_frames=at, key_values=rows[at, 0])
+            else:
+                model = dict(keys=None, kind=None, key_values=None)  # one key per frame
+            log(_t('  rotation: %d프레임은 그 프레임에서 잰 값으로 바꿈 (편집본 %s번째 프레임)',
+                   '  rotation: %d frames take the values measured at the frame (edit frames #%s)') % (
+                int(fixed.sum()), _ranges(np.flatnonzero(fixed) + 1)))
+        if flag.any():
+            res['confidence_warn'] = list(res.get('confidence_warn') or []) + [
+                KR_WARN_FRAMES % _ranges(np.flatnonzero(flag) + 1)]
+        return rows, model
+
+    use = None if ctx.ok.all() else ctx.ok  # the frames that count, when the user excluded some
+    if use is not None and int(use.sum()) < 4:
+        return keep('too few frames')
+    t0 = time.time()
+    if mode == 'auto' and not checked and plain is not None:
+        no_rot, amax, vmin = keyrot_precheck(ctx, plain, tc, flops)
+        T['precheck'] = time.time() - t0
+        info.update(pre_deg=amax, pre_ncc=vmin)
+        if no_rot:
+            return keep('precheck')
+    if ctx.level is None and plain is not None:
+        kr_media_level(ctx, plain, tc)  # 'on', or a context made after the check: the floor of this media
+    info.update(level=ctx.level, floor=ctx.floor)
+    stage(0.05)
+    t0 = time.time()
+    span = KR_SEED_SPAN_ON if mode == 'on' else KR_SEED_SPAN
+    done = [0]
+
+    def tick():
+        done[0] += 1
+        stage(0.05 + 0.35 * min(1.0, done[0] / float(max(1, n))), poll=False)
+    # Endpoint retries reuse only seeds measured under the same effective mask.
+    # Propagation is repeated because the additional starts can change its path.
+    ctx._kr_seed_cache = {} if mode == 'auto' else None
+    trk = kr_track_edit(ctx, plain, tc, flops, span, info, tick)
+    if mode == 'auto' and max(2, int(round(n / float(KR_SEED_SPAN_ON)))) > max(2, int(round(n / float(span)))) and \
+            (trk is None or level(trk) < KR_STRONG_NCC):
+        # a weak track on a longer edit: once more with the denser start states 'on' uses
+        retry = kr_track_edit(ctx, plain, tc, flops, KR_SEED_SPAN_ON, info, tick)
+        if retry is not None and (trk is None or level(retry) > level(trk)):
+            trk = retry
+    if mode == 'on' and not usable(trk):
+        # the user says the edit is rotated: one more try with every start state from the whole-circle search
+        log(_t('  rotation: 추적이 약해 전 방향 탐색으로 다시 시도', '  rotation: weak track, trying again from the whole-circle search'))
+        retry = kr_track_edit(ctx, plain, tc, flops, span, info, tick, full=True)
+        if retry is not None and (trk is None or level(retry) > level(trk)):
+            trk = retry
+    T['track'] = time.time() - t0
+    if not usable(trk):
+        return keep('no usable track', failed=True)
+    curve, opt, model = kr_track_curves(trk, use)
+    rows = np.column_stack([curve, opt])
+    fl = trk['fl']
+    if ctx.burn is not None:
+        ctx.set_exclude(kr_confirm_burn(ctx, trk, rows, ctx.burn))
+        info['burn'] = 0.0 if ctx.exclude is None else float(ctx.exclude.mean())
+    t0 = time.time()
+    curve, model, info['curve_guard'] = kr_guard_curve(ctx, trk, curve, model)
+    rows[:, 0] = curve
+    ev = kr_evidence(ctx, plain, trk, curve, rows)
+    if ev['max_deg'] >= KR_MIN_DEG and ev['gain'] < 0.0 and info.get('burn', 0.0) >= KR_BURN_RETRACK:
+        # An upright burn-in of some size pulled the track off (it explains the frames worse than no rotation
+        # does): track once more with the confirmed burn-in pixels left out.
+        again = kr_track_edit(ctx, plain, tc, flops, span, info, tick)
+        if again is not None:
+            c2, o2, m2 = kr_track_curves(again, use)
+            c2, m2, g2 = kr_guard_curve(ctx, again, c2, m2)
+            r2 = np.column_stack([c2, o2])
+            e2 = kr_evidence(ctx, plain, again, c2, r2)
+            info['retracked'] = bool(e2['s_trk'] > ev['s_trk'])
+            if info['retracked']:
+                trk, curve, opt, model, rows, fl, ev = again, c2, o2, m2, r2, again['fl'], e2
+                info['curve_guard'] = g2
+    if mode == 'auto' and ev['turned'] >= KR_GAIN_FRAMES and \
+            kr_rotation_zone(ev, model['keys'], mode)[0] == 'hint':
+        # Texture-selected starts can leave the ends on another time path. The static
+        # anchor then damages those pairs before the rotation evidence is assessed.
+        # Re-measure the ends of each counted run; keep the same evidence thresholds.
+        valid = np.flatnonzero(ctx.ok)
+        runs = np.split(valid, np.where(np.diff(valid) > 1)[0] + 1)
+        ends = sorted(set(int(t) for run in runs if len(run) for t in (run[0], run[-1])))
+        retry_info = {}
+        retry = kr_track_edit(ctx, plain, tc, flops, span, retry_info, tick, extra_starts=ends)
+        if usable(retry):
+            c2, o2, m2 = kr_track_curves(retry, use)
+            c2, m2, g2 = kr_guard_curve(ctx, retry, c2, m2)
+            r2 = np.column_stack([c2, o2])
+            e2 = kr_evidence(ctx, plain, retry, c2, r2)
+            if kr_rotation_zone(e2, m2['keys'], mode)[0] == 'weak':
+                e2['parts'] = kr_parts_differ(ctx, retry, c2, e2)
+            if e2['s_trk'] > ev['s_trk'] and kr_rotation_zone(e2, m2['keys'], mode)[0] in ('clear', 'weak'):
+                info.update(retry_info)
+                info['endpoint_retry'] = dict(starts=ends, previous_gain=ev['gain'],
+                                              previous_score=ev['s_trk'])
+                trk, curve, opt, model, rows, fl, ev = retry, c2, o2, m2, r2, retry['fl'], e2
+                info['curve_guard'] = g2
+    if kr_rotation_zone(ev, model['keys'], mode)[0] == 'weak':
+        ev['parts'] = kr_parts_differ(ctx, trk, curve, ev)  # preserve pooled and persistent single-cut evidence
+    zone, flag = kr_rotation_zone(ev, model['keys'], mode)
+    T['evidence'] = time.time() - t0
+    info.update(ev, keys=model['keys'], kind=model['kind'], trk_ncc=level(trk), zone=zone)
+    if diag is not None:
+        diag['track'] = trk['q']
+    if ev['max_deg'] < KR_MIN_DEG:
+        return keep('no rotation measured')
+    if mode == 'on' and ev['gain'] < -KR_GAIN_HI:
+        info['zone'] = 'none'
+        return keep('the track explains the frames worse than no rotation', failed=True)
+    if zone != 'none':
+        log(_t('  rotation: 판정 — %s (이득 %.4f, 부분 간 차 %s)', '  rotation: verdict — %s (gain %.4f, parts apart %s)') % (
+            {'clear': _t('분명한 회전', 'a clear rotation'),
+             'weak': _t('근거 약함, 회전을 붙이고 확인 필요로 표시', 'weak evidence, the rotation goes out flagged for review'),
+             'apart': _t('회전 의심, 화면 부분마다 각도가 달라 붙이지 않음', 'suspected, not attached: the parts of the frame disagree'),
+             'hint': _t('회전 의심, 근거가 부족해 붙이지 않음', 'suspected, not attached: not enough evidence')}[zone],
+            ev['gain'], _t('재지 않음', 'not asked') if ev.get('parts') is None else '%.2f°' % ev['parts']))
+    if zone not in ('clear', 'weak'):
+        if flag:
+            info['review'] = flag
+        return keep('the parts of the frame see different rotations' if zone == 'apart' else 'rotation evidence too weak')
+
+    def flagged(res):
+        """A rotation that goes out on weak evidence carries the warning of its zone."""
+        if flag and flag not in (res.get('confidence_warn') or []):
+            res['confidence_warn'] = list(res.get('confidence_warn') or []) + [flag]
+        return res
+    log(_t('  rotation: 추적 %.1f° → %.1f° (최대 %.1f°, NCC %.3f, 회전 없이 %.3f)',
+           '  rotation: track %.1f° → %.1f° (largest %.1f°, NCC %.3f, unrotated %.3f)') % (
+        curve[0], curve[-1], ev['max_deg'], ev['ncc_rot'], ev['ncc_rot'] - ev['gain']))
+    stage(0.4)
+
+    cands = {}
+
+    def solve_normalised(name, curve, opt, model, reuse, frac, track=True):
+        """Normalise with (curve, opt), solve, register the candidate. reuse: hand the solver the reference
+        optical instead of letting it search one. track: let the solver animate its optical. The first
+        normalisation holds the shift (and maybe the scale) static, so a drift is still in the frames and the
+        solver needs its own animation to time them. The later solves run without it: after the curves were
+        measured at the solver's path nothing is left to animate, and on an edit normalised across a cut that
+        stage ran for minutes."""
+        t0 = time.time()
+        N, region, ref = kr_normalize_edit(ctx.E, curve, opt, ctx.exclude, use, poll=ctx.poll)
+        info['region_' + name] = float(region.mean())
+        got = None
+        if region.mean() >= KR_REGION_MIN:
+            got = solve_norm(N, region, dict(s=ref['s'], tx=ref['tx'], ty=ref['ty'], flop=fl) if reuse else None, frac,
+                             track)
+        T['solve_' + name] = time.time() - t0
+        if got is None or got[0] is None:
+            return None
+        res, shift, token = got
+        o = res.get('optical') or {}
+        if bool(o.get('flop')) != fl or not o.get('s'):
+            return None  # solved on the other flop than the track: not usable
+        r = kr_solved_rows(res, curve, opt, ref)
+        path = np.asarray(res['path'], float) + shift
+        c = dict(res=res, token=token, path=path, shift=shift, rows=r, ref=ref, model=model,
+                 score=float(np.mean(kr_fixed_scores(ctx, path, r, fl)[ctx.ok])))
+        c['failed'] = c['score'] < ev['s_trk'] - KR_ENGINE_FAIL
+        cands[name] = c
+        return c
+
+    # The scale of a track, like its shift, cannot be told from a time offset where the plate itself zooms and
+    # the edit blends plate frames (the track then stalls on a plate frame and grows the scale instead). When
+    # one static scale explains the frames as well at plate frames nearby, the first normalisation holds the
+    # scale at its median; a real zoom is then measured at the plate frames the solver found
+    # (kr_refine_at_path), which asks for the second solve.
+    opt1 = opt
+    if float(np.ptp(opt[:, 0])) > 0.0:
+        static = opt * (float(np.median(opt[:, 0])) / opt[:, 0])[:, None]
+        if kr_static_scale_fits(ctx, trk, curve, opt, static):
+            opt1, info['scale_static_first'] = static, True
+    # The solver searches its own optical here. Handing it the track's (it removes the rest of the sub-frame
+    # error on some edits) is not safe: on a plate that pans the track's shift carries its time error.
+    best = solve_normalised('norm', curve, opt1, model, False, (0.4, 0.7))
+    stage(0.7)
+    if best is None or best['failed']:
+        # nothing is measured at a failed solve's path; one more try with the track's optical handed over
+        info['engine_failed'] = 1
+        best = solve_normalised('norm2', curve, opt, model, True, (0.7, 0.95), track=False)
+        if best is not None and best['failed']:
+            best = None
+    elif best is not None:
+        t0 = time.time()
+        skip = kr_blend_frames(best['res'])
+        got = kr_refine_at_path(ctx, best['path'], best['rows'], fl, skip)
+        T['refine'] = time.time() - t0
+        if got is not None:
+            curve2, opt2, model2, v2, used = got
+            r1 = best['rows']
+            d_deg = float(np.max(np.abs(curve2 - r1[:, 0])[ctx.ok]))
+            d_px = float(np.max(np.abs(opt2[:, 1:] - r1[:, 2:])[ctx.ok]))
+            d_s = float(np.max(np.abs(opt2[:, 0] / r1[:, 1] - 1.0)[ctx.ok]))
+            gap = v2 - best['score']
+            if skip.any():  # the gain on the frames that were measured
+                gap = v2 - float(np.mean(kr_fixed_scores(ctx, best['path'], r1, fl)[used]))
+            info['refine_skipped'] = int(skip.sum())
+            info.update(refine_deg=d_deg, refine_px=d_px * 128, refine_s=d_s, refine_gap=gap)
+            if d_deg > KR_REFINE_DEG or d_px > KR_REFINE_PX or d_s > KR_REFINE_S or gap > KR_REFINE_NCC:
+                # second solve: curves measured at the solver's timing, and the solver is handed that optical
+                second = solve_normalised('norm2', curve2, opt2, model2, True, (0.75, 0.95), track=False)
+                if second is not None and not second['failed']:
+                    best = second
+            else:
+                # same solve, transform as measured at its own path (the normalisation residue is below the limits)
+                r2 = np.column_stack([curve2, opt2])
+                best = dict(best, rows=r2, model=model2,
+                            score=float(np.mean(kr_fixed_scores(ctx, best['path'], r2, fl)[ctx.ok])))
+    if diag is not None:
+        diag.update((k, c['path'].copy()) for k, c in cands.items())
+
+    def choose_candidate(candidate):
+        cpins = dict((t, q) for t, q in (tc or {}).items()
+                     if t not in ctx.soft or abs(candidate['path'][t] - q) < .5)
+        own = kr_own_path(ctx, candidate['rows'], fl, candidate['path'], cpins or None, max_speed)
+        choice = kr_choose_path(ctx, candidate, own, plain, fl, mode, cpins or None, trk['q'], ctx.ok)
+        return choice, own, cpins
+
+    if best is not None:
+        t0 = time.time()
+        choice, own, pins = choose_candidate(best)
+        info.update(choice, pins_rejected=len(tc or {}) - len(pins))
+        T['own_path'] = time.time() - t0
+        if diag is not None:
+            diag.update(dp=own, final=best['path'].copy())
+    if best is not None and (float((best['res'].get('confidence') or {}).get('amb') or 0) > CONF_AMB_MAX or
+                            (info.get('refine_gap', 0) > KR_REFINE_NCC and
+                             info.get('refine_px', 0) > 128 * KR_REFINE_PX)):
+        t0 = time.time()
+        joint_rows, joint_path, joint_supported = kr_joint_rows(ctx, best['path'], best['rows'], fl, trk)
+        T['joint_fit'] = time.time() - t0
+        info['joint_supported'] = int(joint_supported.sum())
+        if joint_supported.any():
+            joint = solve_normalised('joint', joint_rows[:, 0], joint_rows[:, 1:],
+                                    dict(keys=None, kind=None, key_values=None), True, (0.9, 0.95), track=False)
+            info['joint_review'] = {}
+            if joint is not None and not joint['failed']:
+                t0 = time.time()
+                choice, own, jpins = choose_candidate(joint)
+                T['joint_own_path'] = time.time() - t0
+                # Compare both final arbitrations. Pins already confirmed by the baseline remain anchors.
+                if kr_joint_timing_supported(best, joint, joint_path, joint_supported, ctx.ok, ctx, fl,
+                                             pins, info['joint_review']):
+                    best = joint
+                    info.update(choice, pins_rejected=len(tc or {}) - len(jpins))
+                    info['joint_adopted'] = True
+                    if diag is not None:
+                        diag.update(dp=own, final=best['path'].copy())
+            if diag is not None and joint is not None:
+                diag['joint'] = joint['path'].copy()
+    stage(0.95)
+    p_score = -1.0
+    if plain is not None:
+        ref_rows = best['rows'] if best is not None else rows
+        p_score = float(np.mean(kr_fixed_scores(ctx, plain['path'], ref_rows, fl)[ctx.ok]))
+    info.update(score_plain=p_score, score_solve=None if best is None else best['score'], s_trk=ev['s_trk'])
+    if best is None:
+        # the solver could not solve the normalised edit: the tracker's own smooth time path is all there is
+        info['engine_failed'] = 2
+        rpins = dict(tc or {})
+        for t in [t for t in ctx.soft if t in rpins and abs(float(trk['q'][t]) - rpins[t]) >= 0.5]:
+            del rpins[t]  # the track rejected this timecode reading
+        dp = kr_own_path(ctx, rows, fl, trk['q'], pins=rpins or None, vmax=max_speed)
+        d_each = kr_fixed_scores(ctx, dp, rows, fl)
+        d_score = float(np.mean(d_each[ctx.ok]))
+        info['score_rescue'] = d_score
+        base = cands.get('norm2') or cands.get('norm')
+        if base is None and plain is not None:
+            # no solve of the normalised edit at all: the rescue rides on a copy of the unrotated result
+            base = dict(res=dict(plain.get('kr_source', plain)), shift=plain.get('kr_shift', 0), ref=None,
+                        token=plain.get('kr_token'))
+        # 'auto' takes the rescue only when it clearly beats the unrotated path; under 'on' it only must not lose
+        need = p_score + (KR_RESCUE_GAIN if mode == 'auto' else -KR_PATH_MARGIN)
+        if base is None or d_score < max(need, kr_fits_well(trk['seed'], KR_MIN_NCC, ctx.floor)):
+            info['review'] = KR_WARN_DROPPED  # the evidence spoke for a rotation and none goes out
+            return keep('normalised solve failed', failed=True)
+        if kr_cut_suspected(plain, trk, cands):
+            # the own time path is one smooth path: it cannot follow an edit with a cut in it
+            info['review'] = KR_WARN_CUT
+            return keep('cut suspected', failed=True)
+        res = base['res']
+        own = (dp - int(base['shift'])).astype(np.asarray(res['path']).dtype)
+        # nothing the failed solve reported about timing describes this path: only the rescue warning goes out
+        res.update(path=own, frac=own.astype(float), slow=[], sub_spans=[], lookup=None, sub_diag=None,
+                   blended=np.zeros(n, bool), near_hold=[], cuts=[], confidence_warn=[KR_WARN_RESCUE])
+        for key in ('reversals', 'tc_mismatch'):
+            if key in res:
+                res[key] = type(res[key])() if isinstance(res[key], (list, dict, tuple)) else None
+        res.pop('tnorm', None)
+        # nor do the failed solve's match measures: the ones of the rescue path (1 - NCC under the fixed
+        # per-frame transform stand in for the solver's cost; ambiguity is not measured)
+        cost = 1.0 - np.asarray(d_each, float)
+        valid = np.asarray(res['E_valid'], bool) if res.get('E_valid') is not None and len(res['E_valid']) == n else \
+            np.ones(n, bool)
+        low = np.where(valid & (cost > max(LOWQ_RATIO * float(np.median(cost[valid])), KR_LOST_DROP)))[0]
+        res.update(quality=float(np.median(cost[valid])), lowq=low.tolist(), ambiguous=0, cost=cost,
+                   confidence=dict(amb=0.0, lowq=len(low) / float(max(int(valid.sum()), 1)), half=None))
+        info.update(why='rescue', chosen='rescue')
+        rows, model = guarded(res, dp, rows, model)
+        return flagged(keyrot_attach(res, rows, base['ref'], fl, model, mode, ev, rescue=KR_WARN_RESCUE)), base['token'], info
+    if p_score > best['score'] + KR_PATH_MARGIN:
+        info['review'] = KR_WARN_DROPPED
+        return keep('the unrotated path explains the frames better')
+    info.update(why='rotation', chosen=next((k for k, c in cands.items() if best['res'] is c['res']), 'norm'))
+    res = best['res']
+    # A reposition that drifts on a plate that itself only pans: time and shift cannot be told apart from the
+    # picture (the solver's own warning for an animated reposition, which it did not see on the normalised edit).
+    anchor = -best['rows'][:, 2:4] / best['rows'][:, 1:2] * float(np.median(best['rows'][:, 1]))
+    warn = '시간-이동 모호(플레이트 팬/틸트 + 리포지션 이동 애니메이션 — 경로 확인 권장)'
+    if float(np.ptp(anchor[ctx.ok], axis=0).max()) > 0.004 and warn not in (res.get('confidence_warn') or []):
+        pan = plate_pan_like(ctx.P, np.clip(np.round(best['path']), 0, ctx.np_ - 1).astype(int),
+                             np.asarray(res['E_valid'], bool))
+        if pan is not None and pan[0] > PAN_NCC:
+            res['confidence_warn'] = list(res.get('confidence_warn') or []) + [warn]
+            info['shift_ambiguous'] = True
+    if res.get('slow') or res.get('sub_spans') or np.any(res.get('blended', False)):
+        # Slow segments / sub-frame stretches were measured on frames resampled at thumbnail size; a small
+        # residue of the undone transform reads as time there, and nothing in the picture match shows it.
+        # Blended frames count too (the solver reads them as a mix of two plate frames). What the unrotated
+        # solve found does not: on a rotated edit it reads slow motion into plain frame repeats and freezes
+        # (measured: up to 90 % of the frames of a correct repeat edit), so it is no evidence either way.
+        res['confidence_warn'] = list(res.get('confidence_warn') or []) + [KR_WARN_SLOW]
+        info['slow_warn'] = True
+    rows, model = guarded(res, best['path'], best['rows'], best['model'])
+    return flagged(keyrot_attach(res, rows, best['ref'], fl, model, mode, ev)), best['token'], info
+
+
+def keyrot_solve(E_lum, P_lum, mode, kw, log=print):
+    """solve() with the rotation option: the solve without rotation first, then keyrot_run on top of it.
+    kw: the keyword arguments of the solve() call (without region and rotation)."""
+    import time
+    t0 = time.time()
+    plain = solve(E_lum, P_lum, **kw)
+    if plain is None:
+        return None
+    t_plain = time.time() - t0
+    budget = kr_rotation_deadline()
+    limited = [False]
+    tc = kw.get('tc') or {}
+    pins = dict(tc.get('pins') or {}) if tc.get('mode') != 'hint' else {}
+    pins.update(kw.get('pins') or {})
+
+    def solve_norm(N, region, init, frac, track):
+        solve_poll = kr_deadline(t_plain)
+
+        def poll():
+            budget()
+            solve_poll()
+        inner_log, inner_progress = kw.get('log') or print, kw.get('progress')
+
+        def log_polled(*a):
+            got = inner_log(*a)
+            poll()
+            return got
+
+        def progress_polled(*a):
+            got = inner_progress(*a) if inner_progress is not None else None  # a cancel raised here wins over the time limit
+            poll()
+            return got
+        k2 = dict(kw, track=bool(track and kw.get('track', True)), log=log_polled, progress=progress_polled)
+        if init is not None:
+            k2['init_opt'] = init
+        _KR_POLL[0] = poll
+        try:
+            return solve(N, P_lum, region=region, **k2), 0, None
+        except KeyrotTimeout:
+            limited[0] = True
+            log(_t('  rotation: 회전을 되돌린 풀이가 시간 상한을 넘어 중단', '  rotation: the solve with the rotation undone ran past its time limit and was stopped'))
+            return None
+        finally:
+            _KR_POLL[0] = None
+    try:
+        budget()
+        skip = None if kw.get('exclude') is None else np.asarray(kw['exclude'], bool)
+        # overlays and bars are looked for on the frames that count: an excluded frame is no evidence for them either
+        seen = E_lum[~skip] if skip is not None and skip.any() and not skip.all() else E_lum
+        burn, burn_info = overlay_mask(seen, edit_static_mask(seen))
+        flat = kr_flat_bar_rows(seen)
+        ctx = KeyrotCtx(E_lum, P_lum, burn=burn,
+                        bars=kr_bar_mask(E_lum.shape[1:], tuple(max(a, b) for a, b in zip(burn_info['bars'], flat))),
+                        blind=kr_bars_unseen(burn_info['bars'], flat), skip=skip, budget=budget)
+        ctx.poll()
+        res, _, info = keyrot_run(ctx, plain, solve_norm, mode, tc=pins or None, soft=set(pins) - set(kw.get('pins') or {}),
+                                  flops=(False, True) if kw.get('allow_flop', True) else (False,), log=log,
+                                  max_speed=kw.get('max_speed'))
+        budget()
+    except Cancelled:
+        raise
+    except KeyrotBudgetExceeded:
+        return keyrot_budget_result(plain, mode, log)
+    except Exception as error:
+        return keyrot_failed(plain, error, mode, log)
+    out = keyrot_result(plain, res, info, mode, log)
+    return keyrot_budget_result(out, mode, log) if limited[0] else out
+
+
+def keyrot_budget_result(res, mode, log):
+    """Mark an incomplete search, even when a completed candidate was retained after an inner timeout."""
+    if KR_WARN_BUDGET not in (res.get('confidence_warn') or []):
+        res['confidence_warn'] = list(res.get('confidence_warn') or []) + [KR_WARN_BUDGET]
+    res['rotation_note'] = _t('회전: 시간 상한 — 결과 확인 필요',
+                              'Rotation: time limit — review required')
+    res['rotation_budget_limited'] = True
+    log(_t('  rotation: 시간 상한으로 일부 후보 미확인 — 결과 확인 필요',
+           '  rotation: time limit left some candidates unchecked — review required'))
+    return res
+
+
+def keyrot_failed(plain, error, mode, log):
+    """The rotation path raised: the unrotated result, already solved, is kept and flagged for review."""
+    import traceback
+    log(_t('  rotation: 오류 — 회전 없는 결과 사용 (%s: %s)', '  rotation: error — using the result without rotation (%s: %s)') % (
+        type(error).__name__, error))
+    log(traceback.format_exc())
+    if KR_WARN_ERROR not in (plain.get('confidence_warn') or []):
+        plain['confidence_warn'] = list(plain.get('confidence_warn') or []) + [KR_WARN_ERROR]
+    plain['rotation_note'] = _t('회전: 오류 — 회전 없는 결과', 'Rotation: error — result without rotation')
+    return plain
+
+
+def keyrot_result(plain, res, info, mode, log):
+    """Log the outcome of keyrot_run and return the result to use. Under 'on' (the user said the edit is
+    rotated) an unrotated outcome is noted on the result (res['rotation_note']) for the report."""
+    if res is not None:
+        log(_t('  rotation: %s 사용 (%s)', '  rotation: %s used (%s)') % (
+            rotation_text(res), _t('구제 경로', 'rescue path') if res['rotation'].get('rescue') else
+            _t('시간은 회전 없는 풀이와 같음', 'timing as solved without rotation') if info.get('plain_timing') else
+            _t('정규화 풀이', 'normalised solve')))
+        res['rotation']['info'] = info
+        if info.get('moved') and not res['rotation'].get('rescue') and not info.get('plain_timing'):
+            log(_t('  rotation: 풀이 경로에서 %d프레임 옮김 (기준 경로 %s)', '  rotation: %d frames moved off the solved path (base path %s)') % (
+                info['moved'], info.get('base')))
+        return res
+    why = {'precheck': _t('회전 없음 (사전 검사)', 'none (quick check)'),
+           'too few frames': _t('제외하고 남은 프레임 부족', 'too few frames left after the exclusions'),
+           'no usable track': _t('추적 실패', 'the track failed'),
+           'no rotation measured': _t('회전 없음', 'none measured'),
+           'the track explains the frames worse than no rotation': _t('추적이 회전 없는 설명보다 나쁨', 'the track fits worse than no rotation'),
+           'rotation evidence too weak': _t('증거 부족', 'not enough evidence'),
+           'the parts of the frame see different rotations': _t('화면 부분마다 각도가 다름', 'the parts of the frame disagree'),
+           'normalised solve failed': _t('회전을 되돌린 풀이 실패', 'the solve with the rotation undone failed'),
+           'cut suspected': _t('컷 의심 — 회전을 되돌린 풀이 실패', 'possible cut — the solve with the rotation undone failed'),
+           'the unrotated path explains the frames better': _t('회전 없는 경로가 더 잘 맞음', 'the path without rotation fits better'),
+           }.get(info.get('why'), info.get('why'))
+    log(_t('  rotation: %s — 회전 없는 결과 사용', '  rotation: %s — using the result without rotation') % why)
+    if info.get('review') and info['review'] not in (plain.get('confidence_warn') or []):
+        plain['confidence_warn'] = list(plain.get('confidence_warn') or []) + [info['review']]
+    if mode == 'on':
+        plain['rotation_note'] = _t('회전: %s — 회전 없는 결과', 'Rotation: %s — result without rotation') % why
+    return plain
+
+
 TC_OPTICAL_RETRY_COVER = 0.80
 TC_OPTICAL_RETRY_TEXTURE = 0.01
 TC_OPTICAL_RETRY_NCC = 0.90
@@ -2853,6 +5414,9 @@ def qc_refine_rendered_anchors(edit, plate, E_lum, res, edit_first, plate_first,
     if opt.get('note') == 'identity' or (trk is not None and trk.get('animated')):
         return res
     if (res.get('split') or {}).get('split'):
+        return res
+    if opt.get('rot'):
+        log(_t('  QC optical refine: 회전 감지 결과에서는 고해상도 정밀화 생략', '  QC optical refine: skip high-resolution refinement for a detected rotation'))
         return res
     W = 512
     _, _, edit_h = _thumb_size(edit, W)
@@ -5048,6 +7612,8 @@ def refine_track_cost(E_lum, P_lum, trk, mask, E_valid, P_valid, path, stride=4,
     K, TX, TY, SS = [], [], [], []
     for t in keys:
         best = None
+        if _KR_POLL[0] is not None:  # time budget of the rotation path (kr_deadline); unset otherwise
+            _KR_POLL[0]()
         for q in range(max(0, int(path[t]) - win), min(P - 1, int(path[t]) + win) + 1):
             if not P_valid[q]:
                 continue
@@ -8062,7 +10628,7 @@ def _a3_retry_result(plate, edit, opts, ctx, excl, pin_frames, tcf, ef,
 def solve(E_lum, P_lum, P_valid_files=None, detect_optical=True, allow_flop=True,
           detect_slow_on=True, log=print, progress=None, init_opt=None,
           detect_split=False, track=True, region=None, exclude=None, pins=None, hints=None, tc=None, abort_if_same=None,
-          max_speed=16, tc_track_values=None, _a3_checkpoint=None):
+          max_speed=16, tc_track_values=None, _a3_checkpoint=None, rotation=None):
     """
     init_opt (reuse the stage 1 optical), candidate-column matching
     repeated split-composite detection, optical animation re-match
@@ -8073,7 +10639,18 @@ def solve(E_lum, P_lum, P_valid_files=None, detect_optical=True, allow_flop=True
     tc = dict(pins={t: p}, hints={t: (p, w)}): TC-first mode. For each cost matrix, tc_first_pins applies the image veto /
             offset check, then the remaining TCs go in as pins (forced) and unconfident TCs as weak hints. Unlike user pins,
             path discontinuities (jumps) are not allowed - only speed changes (if TC jumps, the path cannot keep the pins of that stretch and a split cut is suspected)
+    rotation: None / False / 'off' = off (the default, nothing changes). 'auto' / 'on' (True reads as 'auto') = the
+            keyframed rotation path of keyrot_solve around this solve: the result may carry a per-frame rotation in
+            res['rotation'] (and optical['rot'] / track['rot']). Convention: about the edit frame centre,
+            counter-clockwise positive (the sign of the Nuke Transform `rotate` knob), applied after scale /
+            translate / flop: edit = R(rot) * (s * plate + t). Not combined with region or detect_split.
     """
+    if rotation_mode(rotation) != 'off' and region is None and not detect_split and detect_optical:
+        return keyrot_solve(E_lum, P_lum, rotation_mode(rotation), dict(
+            P_valid_files=P_valid_files, detect_optical=detect_optical, allow_flop=allow_flop,
+            detect_slow_on=detect_slow_on, log=log, progress=progress, init_opt=init_opt, track=track,
+            exclude=exclude, pins=pins, hints=hints, tc=tc, abort_if_same=abort_if_same, max_speed=max_speed,
+            tc_track_values=tc_track_values, _a3_checkpoint=_a3_checkpoint), log=log)
     E, He, We = E_lum.shape
     P = P_lum.shape[0]
     manual_region = None
@@ -8808,7 +11385,7 @@ def _solve_finish(E, E_lum, E_valid, P, P_lum, P_valid, U, Wp_img, coords, cuts,
 
 
 def locate_range(E_lum, P_lum_s, P_ok, detect_optical=True, allow_flop=True, log=print,
-                 split=False, exclude=None, region=None):
+                 split=False, exclude=None, region=None, init_opt=None):
     """
     Stage 1: estimate the optical on stride plates + search the used range
     Returns: (lo_idx, hi_idx, opt)  indices are relative to the stride array
@@ -8826,9 +11403,9 @@ def locate_range(E_lum, P_lum_s, P_ok, detect_optical=True, allow_flop=True, log
     if exclude is not None:
         E_valid &= ~np.asarray(exclude, bool)
     P_valid = np.asarray(P_ok, bool) & (P_lum_s.reshape(len(P_lum_s), -1).std(1) > 0)
-    opt = estimate_optical(E_lum, mask0, E_valid, P_lum_s, P_valid,
-                           allow_flop=allow_flop, detect=detect_optical, log=log,
-                           subregions=split)
+    opt = dict(init_opt) if init_opt is not None else estimate_optical(
+        E_lum, mask0, E_valid, P_lum_s, P_valid, allow_flop=allow_flop, detect=detect_optical, log=log,
+        subregions=split)
     Wp, cov = warp_plate_stack(P_lum_s, opt, He, We)
     m = mask0 & cov
     if opt.get('rmask') is not None:
@@ -10624,7 +13201,9 @@ def shot_review_reasons(res, coverage_review=False):
     beta = res.get('reframe_output_beta')
     if beta is not None:
         if isinstance(beta, dict):
-            beta_keys = {'requested', 'create', 'review', 'reason', 'mode', 'notice', 'risks', 'risk_detail'}
+            # 'rotation' is the detected angle the output Transform carries; a result is not a review case for it
+            beta_keys = {'requested', 'create', 'review', 'reason', 'mode', 'notice', 'risks', 'risk_detail',
+                         'rotation'}
             if set(beta) - beta_keys or (beta and not any(
                     key in beta for key in ('requested', 'create', 'review'))):
                 add('리프레임 Beta 상태 확인 필요')
@@ -11341,10 +13920,16 @@ def _ensure(node, d, first, last, incr, box, crop_reformat, W, H, blur, reuse, l
     t0 = time.time()
     log('render %s %s %d-%d x%d (%d f) @%dx%d' % (tag, node.name(), missing[0], missing[-1], incr,
                                                    len(missing), W, H))
-    chunks = render_chunks(missing[0], missing[-1], incr)
-    if _RENDER_WATCH is None or len(chunks) < 2:
-        chunks = [(missing[0], missing[-1])]
-    total = len(range(missing[0], missing[-1] + 1, incr))
+    chunks = []
+    start = end = missing[0]
+    size = 1
+    for frame in missing[1:]:
+        if frame != end + incr or (_RENDER_WATCH is not None and size >= RENDER_CHUNK):
+            chunks.append((start, end))
+            start, size = frame, 0
+        end, size = frame, size + 1
+    chunks.append((start, end))
+    total = len(missing)
     # One set of temporary nodes for every chunk: creating/deleting a Group of nodes per chunk costs
     # callbacks and Node Graph updates that grow with the size of the open script.
     done = [0]
@@ -11439,17 +14024,25 @@ def load_preview(node, frames, log=print):
     ok = np.zeros(len(frames), bool)
     for i, f in enumerate(frames):
         _watch_tick(i, len(frames), 'load')
+        fp = '%s/t.%06d.exr' % (d, f)
         try:
-            ch = read_exr('%s/t.%06d.exr' % (d, f))
-            keys = dict((k.split('.')[-1].upper(), k) for k in ch)
+            ch = read_exr(fp)
+            keys = {c: [k for k in ch if k.split('.')[-1].upper() == c] for c in 'RGB'}
+            if any(len(names) != 1 for names in keys.values()):
+                raise ValueError(_t('미리보기 RGB 채널이 올바르지 않습니다', 'Invalid preview RGB channels'))
             for j, c in enumerate('RGB'):
-                if c in keys:
-                    a = np.nan_to_num(ch[keys[c]], nan=0.0, posinf=0.0, neginf=0.0)
-                    hh, ww = min(H, a.shape[0]), min(W_PREVIEW, a.shape[1])
-                    arr[i, :hh, :ww, j] = a[:hh, :ww]
+                a = ch[keys[c][0]]
+                if a.shape != (H, W_PREVIEW):
+                    raise ValueError(_t('미리보기 이미지 크기가 올바르지 않습니다', 'Invalid preview image dimensions'))
+                arr[i, :, :, j] = np.nan_to_num(a, nan=0.0, posinf=0.0, neginf=0.0)
             ok[i] = True
         except Exception as e:
             log('  preview read fail %d: %s' % (f, e))
+            arr[i] = 0
+            try:
+                os.remove(fp)
+            except OSError:
+                pass
     return arr, ok
 
 
@@ -12226,6 +14819,7 @@ LAY = dict(edit=(-199, -5), tw=(0, 248), fr=(0, 298), rf=(0, 336), tr=(0, 388),
            to=(-199, 243), mg=(0, 483), dot=(34, 573), mg_step=230,  # 2026-11-07 user reference layout: edit column on the left (x measured by edit_column_dx), one B pipe down the plate column
            report=(250, 168), summary=(-100, 68), region=(130, 298), region_rf=(130, 336))
 QC_DIFF_DROP = 95  # Difference sits this far below the end of the output tree (user reference)
+ROTATE_DROP = 60  # the rotation Transform sits this far below the optical Transform (the row step of the look Grade)
 DIFF_LAYOUTS = (('pipe', 'B 파이프 (Difference가 플레이트 열 안)'), ('branch', '옆 가지 (분기 Dot + 옆 QC 칸)'))
 DIFF_LAYOUT_TIP = ('QC Difference를 놓는 방식\n'
                    'B 파이프: 출력 트리 한 줄 안에 두고 에딧은 왼쪽 칸에서 수평으로 들어옵니다 (기본, TimeWarp만 복사하기 쉬움)\n'
@@ -12411,6 +15005,12 @@ def interp_slow_status_line(results):
     return _t('  ·  보간 슬로우 %d구간 (%d프레임)', '  ·  Interpolated slow motion: %d ranges (%d frames)') % (n, fr)
 
 
+def rotation_status_line(results):
+    """Status line tail ('  ·  ...') for the results that carry a rotation."""
+    texts = [rotation_text(r) for r in results if r.get('rotation')]
+    return _t('  ·  회전: %s', '  ·  Rotation: %s') % ', '.join(texts) if texts else ''
+
+
 def reframe_output_policy(opts, res):
     """Result-transform gate. This consumes solved optical data and never changes the retime solution."""
     requested = bool(opts.get('reframe_output'))
@@ -12450,8 +15050,11 @@ def reframe_output_policy(opts, res):
     animated = bool(trk.get('animated'))
     notice = '' if animated else ('애니메이션 추적 꺼짐 — 정적 Transform 출력' if not opts.get('track') else
                                   '검증된 애니메이션 추적 없음 — 정적 Transform 출력')
-    return dict(requested=True, create=True, review=bool(risks), reason='', notice=notice, risks=risks,
-                mode='animated' if animated else 'static')
+    policy = dict(requested=True, create=True, review=bool(risks), reason='', notice=notice, risks=risks,
+                  mode='animated' if animated else 'static')
+    if (res.get('optical') or {}).get('rot'):
+        policy['rotation'] = float(res['optical']['rot'])  # the output Transform also carries the detected rotation
+    return policy
 
 
 def reframe_output_warning(plate_name, policy):
@@ -12480,7 +15083,9 @@ def reframe_output_risk_detail(res, out_first):
 
 
 def _build_optical_transform(edit, source, res, out_first, tag, px, py, beta=False, owned_nodes=None):
-    """Width-fit source plus the shared optical Transform used by QC and Beta output."""
+    """Width-fit source plus the shared optical Transform used by QC and Beta output, and, when the result
+    carries a detected rotation, a second Transform right after it that only rotates.
+    -> (Reformat, optical Transform, rotation Transform or None)"""
     fmt, fmt_name = _edit_format(edit)
     ef = edit.format()
     We, He = float(ef.width()), float(ef.height())
@@ -12496,6 +15101,15 @@ def _build_optical_transform(edit, source, res, out_first, tag, px, py, beta=Fal
     _set(tr, 'filter', 'Cubic')
     sgn = -1.0 if o['flop'] else 1.0
     animated = trk is not None and trk.get('animated')
+    # Detected rotation (Beta): edit = R(rot) * (s * plate + t) about the edit centre, counter-clockwise
+    # positive (the sign of the `rotate` knob). The model is "reposition first, then rotate", and the nodes
+    # follow it: this Transform scales and translates exactly as it does for an unrotated result, and a second
+    # Transform (below) rotates about the same centre. T(c) R T(-c) * T(c + t) S T(-c) = T(c) R T(t) S T(-c).
+    # A keyed rotation carries one angle per frame in track['rot'] (keyrot_attach).
+    rot = float(o.get('rot') or 0.0)
+    rot_t = trk.get('rot') if animated else None
+    rot_t = np.asarray(rot_t, float) if rot_t is not None and np.ndim(rot_t) else None
+    keyed = rot_t is not None and float(np.ptp(rot_t)) > 1e-9
     if animated:
         ks, kt = tr['scale'], tr['translate']
         for kn in (ks, kt):
@@ -12516,7 +15130,7 @@ def _build_optical_transform(edit, source, res, out_first, tag, px, py, beta=Fal
             tr['scale'].setValue(sgn * s_, 0)
             tr['scale'].setValue(s_, 1)
         tr['translate'].setValue([float(o['tx']) * We, -float(o['ty']) * We])
-        if o.get('note') == 'identity':
+        if o.get('note') == 'identity' and not rot:
             tr['disable'].setValue(True)
     if beta:
         policy = res.get('reframe_output_beta') or reframe_output_policy(
@@ -12532,7 +15146,32 @@ def _build_optical_transform(edit, source, res, out_first, tag, px, py, beta=Fal
         tr['label'].setValue(_t('animated optical', 'animated optical'))
     tr.setInput(0, rf)
     tr.setXYpos(px + LAY['tr'][0], py + LAY['tr'][1])
-    return rf, tr
+    if not (keyed or rot):
+        return rf, tr, None
+    # The rotation alone, right after the optical Transform (nothing in between: the two concatenate and the
+    # picture is filtered once). The angles go out as they are, a continuous curve that is not folded.
+    rt = _register_owned(nuke.nodes.Transform(
+        name=_uname(_node_name(('rotate_Beta_' if beta else 'rotate_') + tag))), owned_nodes)
+    rt['center'].setValue([We * 0.5, He * 0.5])
+    _set(rt, 'filter', 'Cubic')
+    if keyed:
+        # the keys of the key model when the curve is one made of straight pieces, else a key on every frame
+        info = res.get('rotation') or {}
+        kr = rt['rotate']
+        kr.setAnimated(0)
+        if info.get('kind') == 'linear' and info.get('keys'):
+            for t, a in zip(info['key_frames'], info['key_values']):
+                kr.setValueAt(float(a), out_first + int(t), 0)
+            kr.animation(0).changeInterpolation(kr.animation(0).keys(), nuke.LINEAR)
+        else:
+            for t in range(len(rot_t)):
+                kr.setValueAt(float(rot_t[t]), out_first + t, 0)
+    else:
+        rt['rotate'].setValue(float(rot_t[0]) if rot_t is not None else rot)
+    rt['label'].setValue(_t('회전 — %s', 'Rotation — %s') % (rotation_text(res) or '%.1f°' % rot))
+    rt.setInput(0, tr)
+    rt.setXYpos(px + LAY['tr'][0], py + LAY['tr'][1] + ROTATE_DROP)
+    return rf, tr, rt
 
 
 def qc_column_offset(tag, diff_name):
@@ -12567,10 +15206,14 @@ def qc_edit_dot(difference):
 
 
 def qc_transform_node(created, beta=False):
-    """Return the exact optical Transform handle, avoiding unrelated Transform nodes."""
-    suffix = 'reframe_Beta_' if beta else 'optical_'
-    return next((node for node in created if node.Class() == 'Transform'
-                 and _node_name_startswith(node, suffix)), None)
+    """Return the end of the optical chain, avoiding unrelated Transform nodes: the rotation Transform when the
+    result carries a rotation, else the exact optical Transform handle."""
+    for suffix in (('rotate_Beta_', 'reframe_Beta_') if beta else ('rotate_', 'optical_')):
+        node = next((node for node in created if node.Class() == 'Transform'
+                     and _node_name_startswith(node, suffix)), None)
+        if node is not None:
+            return node
+    return None
 
 
 def _apply_qc_grade_branch(created, tr, look, tag=''):
@@ -12831,9 +15474,12 @@ def build_nodes(edit, plate, res, plate_first, out_first, edit_qc=None, qc_ancho
     if edit_qc is None and not reframe_output:
         return created
 
-    rf, tr = _build_optical_transform(edit, fr, res, out_first, tag, px, py, beta=reframe_output,
-                                      owned_nodes=owned_nodes)
+    rf, tr, rt = _build_optical_transform(edit, fr, res, out_first, tag, px, py, beta=reframe_output,
+                                          owned_nodes=owned_nodes)
     created += [rf, tr]
+    if rt is not None:
+        created.append(rt)
+        tr = rt  # the end of the optical chain: what follows hangs under the rotation
     if edit_qc is None:
         return created
 
@@ -12953,10 +15599,10 @@ def output_timecode_label(plan, out_first):
 
 
 def output_tree_tail(created, grade=None):
-    """ end of the output tree: look Grade > reframe Beta Transform > optical Transform > FrameRange"""
+    """ end of the output tree: look Grade > rotation Transform > reframe Beta Transform > optical Transform > FrameRange"""
     if grade is not None:
         return grade
-    for suffix in ('reframe_Beta_', 'optical_'):
+    for suffix in ('rotate_Beta_', 'rotate_', 'reframe_Beta_', 'optical_'):
         node = next((n for n in created if n.Class() == 'Transform' and _node_name_startswith(n, suffix)), None)
         if node is not None:
             return node
@@ -13172,6 +15818,28 @@ def _report_detail_text(value):
         '검증된 애니메이션 추적 없음 — 정적 Transform 출력': 'no validated animated track — static Transform output',
         '시간-이동 모호(플레이트 팬/틸트 + 리포지션 이동 애니메이션 — 경로 확인 권장)':
             'time/translation ambiguity (plate pan/tilt + animated repositioning — review the path)',
+        '회전 구제 경로(정규화 풀이 실패 — 홀드·보간 슬로우 미검출, 경로 확인 필요)':
+            'rotation rescue path (the solve with the rotation undone failed — holds and interpolated slow motion not detected, review the path)',
+        '회전 + 컷 의심(회전을 되돌린 풀이 실패 — 회전 없는 결과, 확인 필요)':
+            'rotation with a possible cut (the solve with the rotation undone failed — result without rotation, review it)',
+        '회전 확인 중 오류(회전 없는 결과 사용 — 확인 필요)':
+            'error while checking the rotation (result without rotation used — review it)',
+        '회전 시간 상한(일부 후보 미확인 — 결과 확인 필요)':
+            'Rotation time limit (some candidates unchecked — review required)',
+        '회전 근거 약함(화면 부분마다 잰 각도가 조금 다름 — 회전은 붙임, 확인 필요)':
+            'weak rotation evidence (the parts of the frame measure slightly different angles — rotation attached, review it)',
+        '회전 근거 약함(화면 부분별 각도를 잴 수 없음 — 회전은 붙임, 확인 필요)':
+            'weak rotation evidence (the parts of the frame could not be measured — rotation attached, review it)',
+        '회전 근거 약함(회전으로 나아지는 정도가 작음 — 회전은 붙임, 확인 필요)':
+            'weak rotation evidence (the rotation improves the match only a little — rotation attached, review it)',
+        '회전 의심(화면 부분마다 각도가 다름 — 회전 없는 결과, 확인 필요)':
+            'possible rotation (the parts of the frame measure different angles — result without rotation, review it)',
+        '회전 의심(근거 부족 — 회전 없는 결과, 회전이 맞다면 있음으로 다시 실행)':
+            'possible rotation (not enough evidence — result without rotation; if the edit is rotated, run again with Rotation set to On)',
+        '회전 의심(회전을 넣은 풀이가 회전 없는 결과보다 못함 — 회전 없는 결과, 확인 필요)':
+            'possible rotation (the solve with the rotation was worse than the result without it — result without rotation, review it)',
+        '회전 + 보간 슬로우(회전을 되돌린 그림에서 잰 서브프레임 lookup — 결과 확인 필요)':
+            'rotation with interpolated slow motion (sub-frame lookup measured on the picture with the rotation undone — review the result)',
         '좋음': 'Good', '보통': 'Fair', '낮음': 'Low',
         'TimeWarp (정수 프레임)': 'TimeWarp (integer frames)',
         '프레임 블렌드': 'Frame blend',
@@ -13182,6 +15850,8 @@ def _report_detail_text(value):
         (r'^모호 프레임 (\d+)%$', r'ambiguous frames \1%'),
         (r'^품질 낮은 프레임 (\d+)%$', r'low-quality frames \1%'),
         (r'^상하 절반 합의 (\d+)%$', r'upper/lower-half agreement \1%'),
+        (r'^회전 미확인 프레임\(편집본 ([\d, -]+)번째 프레임 — 그 프레임에서 잰 값과 출력이 다르거나 잴 수 없음, 확인 필요\)$',
+         r'rotation not confirmed (edit frames #\1 — the output differs from what is measured there or nothing could be measured, review them)'),
         (r'^스케일 범위 밖\(필러/레터박스 의심, 탐색 ([\d.]+)~([\d.]+)\)$',
          r'outside scale range (possible pillarbox/letterbox, searched \1~\2)'),
     )
@@ -13253,6 +15923,16 @@ def report_text(res, edit, plate, edit_first, plate_first, out_first):
     else:
         L.append(_t('옵티컬: scale %.4f  translate %.1f %.1f px%s', 'Optical: scale %.4f  translate %.1f %.1f px%s') % (
             o['s'], o['tx'] * ew, -o['ty'] * ew, '  FLOP' if o['flop'] else ''))
+    rotation = res.get('rotation')
+    if rotation:
+        L.append(_t('회전: %s  (NCC %.3f, 회전 없이 %.3f)', 'Rotation: %s  (NCC %.3f, unrotated %.3f)') % (
+            rotation_text(res), rotation['score'], rotation['score0']))
+        if rotation.get('rescue'):
+            L.append('  [!] ' + _report_detail_text(rotation['rescue']))
+        elif (rotation.get('info') or {}).get('moved') and not rotation['info'].get('plain_timing'):
+            L.append(_t('  회전 경로: 풀이 경로에서 %d프레임 옮김', '  Rotation path: %d frames moved off the solved path') % rotation['info']['moved'])
+    elif res.get('rotation_note'):
+        L.append(res['rotation_note'])
     qcr = res.get('qc_refine')
     if qcr:
         L.append(_t('고해상도 옵티컬 정밀화: %d앵커 @%dpx (NCC +%.4f)',
@@ -13267,6 +15947,9 @@ def report_text(res, edit, plate, edit_first, plate_first, out_first):
             L.append(_t('  Beta 검토 구간: %s', '  Beta review range: %s') % _report_detail_text(beta['risk_detail']))
         if beta.get('notice'):
             L.append('  %s' % _report_detail_text(beta['notice']))
+        if beta.get('rotation'):
+            L.append(_t('  회전 %s 포함 — 각도는 썸네일 해상도로 잰 값', '  Includes rotation %s — the angle is measured at thumbnail resolution') % (
+                rotation_text(res) or '%.1f°' % beta['rotation']))
     elif beta.get('requested'):
         L.append(_t('[!] 리프레임 출력 (Beta) 보류: %s', '[!] Reframe output (Beta) held: %s') % _report_detail_text(beta.get('reason', '지원 조건 미충족')))
     if res.get('boxed'):
@@ -13615,6 +16298,10 @@ def result_note_lines(res, edit_name, plate_name, edit_first, plate_first, out_f
     secondary = res.get('secondary_qc') or {}
     if isinstance(secondary, dict) and secondary.get('status') in ('review', 'limited', 'error'):
         warns.append(secondary_qc_batch_flag(secondary))
+    if res.get('rotation'):
+        infos.append(_t('회전: %s', 'Rotation: %s') % rotation_text(res))
+    elif res.get('rotation_note'):
+        infos.append(res['rotation_note'])
     if coverage:
         (warns if coverage_review else infos).append(_english_report_line(coverage) if ui_language() == 'en' else coverage)
     for reason in reasons:  # reasons without a detail line (TC mismatch, TC precheck ...) are also left as warning lines
@@ -13918,6 +16605,27 @@ _OPTS = (('optical', '옵티컬(리사이즈/리포지션) 감지'),
          ('qc_refine', 'QC 위치 정밀화 (고해상도)'))
 
 
+ROTATION_MODES = (('off', '끔'), ('auto', '자동'), ('on', '있음'))
+ROTATION_TIP = ('기본 끔. 플레이트를 돌려 쓴 싱글샷용입니다. 각도와 확대가 키프레임으로 변해도 됩니다.\n'
+                '자동: 회전 없이 먼저 풀고 회전이 의심될 때만 추적합니다.\n'
+                '있음: 회전이 있다고 보고 항상 추적합니다.\n'
+                '찾은 회전은 QC·리프레임 Transform 바로 뒤의 회전 Transform 에 rotate 키로 들어갑니다.\n'
+                '회전이 있는 샷은 시간이 약 4~5배 걸립니다. 분할합성 모드와 수동 PLATE 영역에서는 쓰지 않습니다.')
+
+
+def rotation_mode_items():
+    """Rotation (Beta) selection box: (setting value, label in the UI language). The saved setting is the value."""
+    return tuple((key, _visible_ui_text(label)) for key, label in ROTATION_MODES)
+
+
+def rotation_saved_mode():
+    return rotation_mode(_ui_get('rotation', 'off'))
+
+
+def rotation_tip():
+    return _visible_ui_text(ROTATION_TIP)
+
+
 def option_default(key):
     """Shared option defaults for Qt, classic Panel, single and batch flows."""
     return key not in ('qc_refine', 'secondary_qc')  # look match on by default; reframe output also on by default (2026-11-08)
@@ -14075,6 +16783,13 @@ def ask_settings():
         c.setToolTip(_OPT_TIPS.get(key, label))
         checks[key] = c
         lay.addWidget(c)
+    cb_rot = QtWidgets.QComboBox()
+    for key, label in rotation_mode_items():
+        cb_rot.addItem(label, key)
+    cb_rot.setCurrentIndex(max(0, cb_rot.findData(rotation_saved_mode())))
+    cb_rot.setToolTip(rotation_tip())
+    lay.addWidget(QtWidgets.QLabel(_visible_ui_text('회전')))
+    lay.addWidget(cb_rot)
 
     bb = QtWidgets.QDialogButtonBox(QtWidgets.QDialogButtonBox.Ok |
                                     QtWidgets.QDialogButtonBox.Cancel)
@@ -14092,12 +16807,14 @@ def ask_settings():
                         'Choose one EDIT and at least one different PLATE node.'))
         return None
     out = dict((k, c.isChecked()) for k, c in checks.items())
+    out['rotation'] = rotation_mode(cb_rot.currentData())
     ff_setting = str(sp_out.value()) if cb_out.currentData() == 'custom' else cb_out.currentData()
     _ui_set('first_frame', ff_setting)
     _ui_set('max_speed', sp_max_speed.value())
     _ui_set('reframe_output', bool(out.get('reframe_output')))
     _ui_set('qc_look', bool(out.get('qc_look')))
     _ui_set('secondary_qc', bool(out.get('secondary_qc')))
+    _ui_set('rotation', out['rotation'])
     out.update(edit=edit, plates=plates, split=rb_split.isChecked(),
                out=ff_setting, max_speed=sp_max_speed.value())
     out['lookup_interpolation'] = lookup_interpolation(cb_lookup.currentData())
@@ -14145,6 +16862,9 @@ def _ask_settings_panel(nodes, d_edit, d_plates):
     p.addEnumerationPulldown(labels['lookup'], ' '.join(label for label, _ in curve_items))
     for key, lb in _OPTS:
         p.addBooleanCheckBox(_visible_ui_text(lb), option_saved_default(key))
+    rot_items = sorted(rotation_mode_items(), key=lambda item: item[0] != rotation_saved_mode())
+    rot_label = _visible_ui_text('회전')
+    p.addEnumerationPulldown(rot_label, ' '.join(label for _, label in rot_items))
     if not p.show():
         return None
     edit = nuke.toNode(p.value(labels['edit']))
@@ -14154,6 +16874,7 @@ def _ask_settings_panel(nodes, d_edit, d_plates):
                         'EDIT and PLATE must be different nodes.'))
         return None
     out = dict((k, p.value(_visible_ui_text(lb))) for k, lb in _OPTS)
+    out['rotation'] = dict((label, key) for key, label in rot_items).get(p.value(rot_label), 'off')
     ff_label = p.value(labels['ff_mode'])
     ff_setting = dict(ff_items)[ff_label]
     if ff_setting == 'custom':
@@ -14173,6 +16894,7 @@ def _ask_settings_panel(nodes, d_edit, d_plates):
     _ui_set('reframe_output', bool(out.get('reframe_output')))
     _ui_set('qc_look', bool(out.get('qc_look')))
     _ui_set('secondary_qc', bool(out.get('secondary_qc')))
+    _ui_set('rotation', out['rotation'])
     out.update(edit=edit, plates=[plate], split=p.value(labels['split']),
                out=ff_setting, max_speed=max_speed)
     out['lookup_interpolation'] = dict(curve_items)[p.value(labels['lookup'])]
@@ -15983,11 +18705,230 @@ def _process_plate_tc_only(plate, E_lum, opts, ctx, excl, pin_frames, tcf, ef, t
     return res, lo, timing
 
 
-def _process_plate(plate, E_lum, opts, ctx, excl, pin_frames, tcf, ef, tc_raw=None, region=None):
+def _kr_subctx(ctx, a, b):
+    """ctx.sub(a, b) that keeps the per-plate attributes the analysis reads from its context."""
+    sub = ctx.sub(a, b)
+    for key, value in ctx.__dict__.items():
+        if key.startswith('a3_'):
+            setattr(sub, key, value)
+    return sub
+
+
+def _process_plate_keyrot(plate, E_lum, opts, ctx, excl, pin_frames, tcf, ef, tc_raw=None, plain=None, box=None):
+    """Rotation (Beta) around _process_plate: the plate is processed without rotation first (exactly the run
+    of the option being off), then keyrot_run decides on top of that result.
+    E_lum: the whole edit frame. plain: callable(ctx) -> (res, lo, timing) when the unrotated run is not this
+    E_lum (the active-area crop of a boxed edit; box = (active box, edit height / width) of that crop).
+    A kept rotation returns the result solved on the normalised whole frame; otherwise the unrotated result
+    comes back unchanged. timing['rotation'] is the time of the rotation path, timing['rotation_second'] the
+    time of the run whose result is not the one returned."""
+    import time
+    mode = rotation_mode(opts.get('rotation'))
+    log = ctx.log
+    sub = _kr_subctx(ctx, 0.0, 0.4)
+    t0 = time.time()
+    if plain is None:
+        res_p, lo_p, timing_p = _process_plate(plate, E_lum, opts, sub, excl, pin_frames, tcf, ef, tc_raw,
+                                               _rotation=False)
+    else:
+        res_p, lo_p, timing_p = plain(sub)
+    t_plain = time.time() - t0
+    try:
+        return _process_plate_keyrot_run(plate, E_lum, opts, ctx, excl, pin_frames, tcf, ef, tc_raw, box, mode,
+                                         res_p, lo_p, timing_p, t_plain)
+    except Cancelled:
+        raise
+    except KeyrotBudgetExceeded as error:
+        discarded = float(getattr(error, 'rotation_second', [0.0])[0])
+        timing = dict(timing_p, rotation=time.time() - t0 - t_plain - discarded, rotation_second=discarded)
+        return keyrot_budget_result(res_p, mode, log), lo_p, timing
+    except Exception as error:
+        return keyrot_failed(res_p, error, mode, log), lo_p, timing_p
+
+
+def _process_plate_keyrot_run(plate, E_lum, opts, ctx, excl, pin_frames, tcf, ef, tc_raw, box, mode,
+                              res_p, lo_p, timing_p, t_plain):
+    """The rotation path of _process_plate_keyrot on top of the unrotated result (res_p, lo_p, timing_p)."""
+    import time
+    log = ctx.log
+    t0 = time.time()
+    deadline = kr_rotation_deadline()
+    second = [0.0]
+    limited = [False]
+
+    def budget():
+        try:
+            deadline()
+        except KeyrotBudgetExceeded as error:
+            # The inner solve's finally updates this receipt while the exception unwinds.
+            error.rotation_second = second
+            raise
+
+    def poll_budget():
+        if ctx.cancelled():
+            raise Cancelled()
+        budget()
+
+    poll_budget()
+    pf, pl = plate.firstFrame(), plate.lastFrame()
+    E = E_lum.shape[0]
+    view = res_p
+    if box is not None:  # the unrotated result in whole-frame coordinates
+        view = uncrop_result(dict(res_p, optical=dict(res_p['optical'])), box[0], box[1], E_lum.shape[1:])
+    pins, soft = {}, set()
+    if tcf:
+        base = plate_tc_base(plate, pf, pl, lambda *a: None, allow_missing=True)
+        if base:
+            tcp = tc_plan(tcf, tc_raw, pf, pl, base[1], E, tentative=len(base) > 2 and base[2])
+            if tcp['mode'] == 'first':
+                pins.update(tcp['pins_abs'])
+                soft = set(pins)  # timecode pins: the solver may reject a misread
+    for fe, fp in (pin_frames or {}).items():
+        if 0 <= fe - ef < E and pf <= fp <= pl:
+            pins[fe - ef] = fp
+            soft.discard(fe - ef)
+    skip = None if excl is None else np.asarray(excl, bool)
+    # overlay candidates (see KeyrotCtx) and bars, from the frames that count
+    seen = E_lum[~skip] if skip is not None and skip.any() and not skip.all() else E_lum
+    burn, burn_info = overlay_mask(seen, edit_static_mask(seen))
+    flat = kr_flat_bar_rows(seen)
+    bars = kr_bar_mask(E_lum.shape[1:], tuple(max(a, b) for a, b in zip(burn_info['bars'], flat)),
+                       None if box is None else box[0])
+    blind = box is None and kr_bars_unseen(burn_info['bars'], flat)  # a boxed edit was solved on its active area
+    last = [0.4, time.time()]
+
+    def report(frac, msg=None):
+        last[0], last[1] = 0.4 + 0.6 * frac, time.time()
+        ctx.progress(last[0], msg)
+
+    def cancelled():
+        # Polled from the inner loops. Reporting the unchanged fraction lets the window process its events
+        # (the Cancel button); a few times a second is enough.
+        if time.time() - last[1] > 0.2:
+            report((last[0] - 0.4) / 0.6)
+        return ctx.cancelled()
+
+    def context(lo, hi):
+        poll_budget()
+        ensure_thumbs(plate, lo, hi, 1, W_PLATE, True, log)
+        P_lum = load_thumbs(plate, list(range(lo, hi + 1)), W_PLATE, log)[0]
+        poll_budget()
+        tc = dict((t, f - lo) for t, f in pins.items() if lo <= f <= hi) or None
+        return (KeyrotCtx(E_lum, P_lum, burn=burn, cancelled=cancelled, bars=bars, blind=blind, skip=skip, budget=budget),
+                dict(view, path=np.asarray(view['path'], float) + (lo_p - lo), kr_shift=lo_p - lo, kr_source=res_p,
+                     kr_token=(lo_p, timing_p)), tc)
+
+    def done(res, lo, timing, t_other):
+        poll_budget()
+        timing.update(rotation=time.time() - t0 - second[0], rotation_second=t_other)
+        if limited[0]:
+            res = keyrot_budget_result(res, mode, log)
+        return res, lo, timing
+    report(0.0, _t('[%s] 회전 확인', '[%s] Checking rotation') % plate.name())
+    lo = lo_p
+    hi = lo + (len(res_p['P_valid']) if res_p.get('P_valid') is not None else int(np.max(res_p['path'])) + 1) - 1
+    kc, pv, tc = context(lo, hi)
+    flops = (False, True) if opts.get('flop') else (False,)
+    if mode == 'auto':
+        no_rot, amax, vmin = keyrot_precheck(kc, pv, tc, flops)
+        kc.poll()
+        if no_rot:
+            log(_t('  rotation: 회전 없음 (사전 검사 최대 %.2f°, NCC %.3f)',
+                   '  rotation: none (quick check: largest %.2f°, NCC %.3f)') % (amax, vmin))
+            return done(res_p, lo_p, timing_p, 0.0)
+    if lo > pf or hi < pl:
+        # Long plate: the range comes from the unrotated run, which may have looked in the wrong place for a
+        # rotated edit. Where that result gives no good start state, the start frames are searched on the
+        # stride thumbnails of the whole plate and the range is taken from there.
+        span = KR_SEED_SPAN_ON if mode == 'on' else KR_SEED_SPAN
+        weak = []
+        for t in kr_start_frames(kc, tc, span):
+            sd = kr_seed_from_plain(kc, t, pv, tc.get(t) if tc else None)
+            if sd is None or sd['v'] < KR_SEED_LOCAL_OK:
+                weak.append(t)
+        if weak:
+            poll_budget()
+            S = max(2, int(math.ceil((pl - pf + 1) / float(COARSE_TARGET))))
+            ensure_thumbs(plate, pf, pl, S, W_PLATE, True, log)
+            fA = list(range(pf, pl + 1, S))
+            ka = KeyrotCtx(E_lum, load_thumbs(plate, fA, W_PLATE, log)[0], cancelled=cancelled,
+                          bars=bars, skip=skip, budget=budget)
+            found = [kr_seed_frame(ka, t, flops) for t in weak]
+            found = [(sd['t'], fA[sd['q']]) for sd in found if sd is not None and sd['v'] >= KR_SEED_OK]
+            if found:
+                ends = []
+                for t, f in found:  # up to 2 plate frames per edit frame either way
+                    ends += [f - 2 * (E - 1 - t), f - 2 * t, f + 2 * t, f + 2 * (E - 1 - t)]
+                if len(found) > 1:  # two start frames give the speed
+                    (ta, fa), (tb, fb) = found[0], found[-1]
+                    v = (fb - fa) / float(tb - ta)
+                    ends = [fa - v * ta, fb + v * (E - 1 - tb), fa, fb]
+                margin = 2 * S + RANGE_MARGIN
+                lo2, hi2 = max(pf, int(min(ends)) - margin), min(pl, int(max(ends)) + margin)
+                if min(hi, hi2) - max(lo, lo2) >= 0 or max(hi, hi2) - min(lo, lo2) < 3 * COARSE_MIN_FRAMES:
+                    lo2, hi2 = min(lo, lo2), max(hi, hi2)  # keep the unrotated run's range when it is near
+                if (lo2, hi2) != (lo, hi):
+                    log(_t('  rotation: plate range %d-%d (전 방향 탐색 기준)', '  rotation: plate range %d-%d (from the whole-circle search)') % (lo2, hi2))
+                    lo, hi = lo2, hi2
+                    kc, pv, tc = context(lo, hi)
+
+    def solve_norm(N, region, init, frac, track):
+        t1 = time.time()
+        sub = _kr_subctx(ctx, 0.4 + 0.6 * frac[0], 0.4 + 0.6 * frac[1])
+        sub.a3_analysis_box = None
+        solve_poll = kr_deadline(t_plain)
+
+        def poll():
+            poll_budget()
+            solve_poll()
+        sub_log, sub_cancelled = sub.log, sub.cancelled
+
+        def log_polled(*a, **k):
+            poll()
+            return sub_log(*a, **k)
+
+        def cancelled_polled():
+            got = sub_cancelled()
+            if not got:  # a cancel wins over the time limit
+                poll()
+            return got
+        sub.log, sub.cancelled = log_polled, cancelled_polled
+        _KR_POLL[0] = poll
+        try:
+            r, lo_r, tm = _process_plate(plate, N, dict(opts, track=bool(track and opts.get('track'))), sub, excl,
+                                         pin_frames, tcf, ef, tc_raw, region=region, rot_init=init, _rotation=False,
+                                         rot_range=(lo, hi))
+        except KeyrotTimeout:
+            limited[0] = True
+            log(_t('  rotation: 회전을 되돌린 풀이가 시간 상한을 넘어 중단', '  rotation: the solve with the rotation undone ran past its time limit and was stopped'))
+            return None
+        finally:
+            _KR_POLL[0] = None
+            second[0] += time.time() - t1
+        return r, lo_r - lo, (lo_r, tm)
+    res, token, info = keyrot_run(kc, pv, solve_norm, mode, tc=tc, flops=flops, log=log, progress=report,
+                                  checked=mode == 'auto', max_speed=opts.get('max_speed', 16), soft=soft)
+    out = keyrot_result(res_p, res, info, mode, log)
+    if res is None:
+        return done(out, lo_p, timing_p, second[0])
+    return done(out, token[0], token[1], t_plain)
+
+
+def _process_plate(plate, E_lum, opts, ctx, excl, pin_frames, tcf, ef, tc_raw=None, region=None,
+                   rot_init=None, _rotation=True, rot_range=None):
     """ one plate: range search -> render -> analysis. Returns (res, lo, timing)
+    With the rotation option (Beta) on, the call goes through _process_plate_keyrot, which comes back here
+    with _rotation=False for the unrotated run and for the normalised edit. Without the option nothing else changes.
+    rot_init: optical handed over by the rotation path; it takes the place of the first-stage optical
+    rot_range: (first, last) plate frames to analyse, given by the rotation path instead of the range search
     JobCtx, exclusion ranges, pins, lagging-TC hints. Stage 1 (stride) is skipped when TC is sufficient
     TC-first mode (tc_plan): confident TC as pin candidates (image veto / offset check happen inside solve)
     """
+    if _rotation and rotation_mode(opts.get('rotation')) != 'off':
+        if opts.get('optical') and not opts.get('split') and region is None and not tc_only_requested(opts):
+            return _process_plate_keyrot(plate, E_lum, opts, ctx, excl, pin_frames, tcf, ef, tc_raw)
+        ctx.log(_t('[%s] 회전: 분할합성·수동 PLATE 영역·TC 전용 모드에서는 쓰지 않습니다 — 회전 없이 진행',
+                   '[%s] Rotation: not used with split composite, a manual PLATE region or TC-only mode — continuing without rotation') % plate.name())
     import time
     if tc_only_requested(opts):
         return _process_plate_tc_only(plate, E_lum, opts, ctx, excl, pin_frames, tcf, ef, tc_raw, region=region)
@@ -16021,9 +18962,11 @@ def _process_plate(plate, E_lum, opts, ctx, excl, pin_frames, tcf, ef, tc_raw=No
     # pulled a 1x edit from 100% to 62% (measured). Only TCs that pass the check become hints
     tc_hint_abs = tcp['hints_abs'] if tcp and tcp['mode'] == 'hint' else {}
 
-    lo, hi, init_opt = pf, pl, None
+    lo, hi, init_opt = pf, pl, rot_init
     rng_tc = tc_pins_abs or tc_hint_abs
-    if len(rng_tc) >= 0.3 * E:
+    if rot_range is not None:
+        lo, hi = rot_range
+    elif len(rng_tc) >= 0.3 * E:
         hv = np.array(sorted(rng_tc.values()))
         # so a few misreads do not skew the range: quantile + generous margin
         q0, q1 = np.percentile(hv, 3), np.percentile(hv, 97)
@@ -16043,7 +18986,7 @@ def _process_plate(plate, E_lum, opts, ctx, excl, pin_frames, tcf, ef, tc_raw=No
             raise Cancelled()
         ctx.progress(0.2)
         ia, ib, init_opt = locate_range(E_lum, P_A, okA, opts['optical'], opts['flop'], log,
-                                        split=opts['split'], exclude=excl, region=region)
+                                        split=opts['split'], exclude=excl, region=region, init_opt=rot_init)
         margin = 2 * S + RANGE_MARGIN
         lo = max(pf, fA[ia] - margin)
         hi = min(pl, fA[ib] + margin)
@@ -17106,6 +20049,10 @@ def _process_job_impl(edit, plates, opts, ctx, exclude_frames, pin_frames, edit_
             roi_rect = (opts.get('plate_regions') or {}).get(plate_id)
             plate_edit, region, plate_box = plate_analysis_inputs(E_lum, E_solve, box, roi_rect)
         plate_ok = e_ok if roi_rect is not None else e_ok_solve
+        # Rotation (Beta) on a boxed edit: a turned clip that does not fill the frame leaves bars that look like
+        # a pillarbox. The unrotated run uses the active-area crop as always; the rotation path the whole frame.
+        rot_boxed = (plate_box is not None and rotation_mode(opts.get('rotation')) != 'off' and opts.get('optical')
+                     and not opts.get('split') and not tc_only_requested(opts))
         tc_roi = (opts.get('plate_tc_rois') or {}).get(plate_id)
         proj = None
         if opts.get('tc') or opts.get('secondary_qc'):
@@ -17142,6 +20089,21 @@ def _process_job_impl(edit, plates, opts, ctx, exclude_frames, pin_frames, edit_
         cached = part_cache.get((split_part['key'], plate_id)) if split_part is not None and tcf is None else None
         if cached is not None:
             res, lo, timing = cached  # the region check above already solved this pair without TC
+        elif rot_boxed:
+            crop = (plate_edit, region, plate_box)
+
+            def plain_crop(c):
+                # what the option-off run does with this plate: the active-area crop
+                c.a3_analysis_box = crop[2]
+                return _process_plate(plate, crop[0], opts, c, excl, pin_frames, tcf, ef, tc_raw,
+                                      region=crop[1], _rotation=False)
+            sub.a3_analysis_box = None
+            res, lo, timing = _process_plate_keyrot(
+                plate, E_lum, opts, sub, excl, pin_frames, tcf, ef, tc_raw, plain=plain_crop,
+                box=(plate_box, edit.format().height() / float(edit.format().width())))
+            if res.get('rotation') is not None:  # the rotation was kept: the whole frame was matched
+                plate_edit, region, plate_box, plate_ok = E_lum, None, None, e_ok
+            sub.a3_analysis_box = plate_box
         else:
             res, lo, timing = _process_plate(plate, plate_edit, opts, sub, excl, pin_frames,
                                              tcf, ef, tc_raw, region=region)
@@ -17177,7 +20139,13 @@ def _process_job_impl(edit, plates, opts, ctx, exclude_frames, pin_frames, edit_
             res['secondary_qc_tc_roi'] = secondary_tc_roi
         if secondary_tc_roi_error:
             res['secondary_qc_tc_roi_unavailable'] = secondary_tc_roi_error
-        if res.get('quality', 0) > WARN_QUALITY:
+        rot_warn = [v for v in (res.get('confidence_warn') or []) if str(v).startswith('회전 ')]  # KR_WARN_*
+        if res.get('quality', 0) > WARN_QUALITY and rot_warn:
+            # the rotation path's own warning (a suspected cut, an error, ...) says why; low similarity alone would hide it
+            warn.append(_t('%s (일치도 %s, %s)', '%s (matching similarity %s, %s)') % (
+                plate.name(), score_text(res['quality']), ', '.join(_report_detail_text(v) for v in rot_warn)))
+            warn_q.append(warn[-1])
+        elif res.get('quality', 0) > WARN_QUALITY:
             warn.append(_t('%s (일치도 %s)', '%s (matching similarity %s)') % (plate.name(), score_text(res['quality'])))
             warn_q.append(warn[-1])
         elif res.get('confidence_warn'):  # do not settle silently on a 'fair' match
@@ -23874,7 +26842,7 @@ def _mk_window_classes(QtWidgets, QtCore, QtGui):
             tc_sig = (tuple(tc_roi) if tc_roi is not None else None,
                       tc_config_signature(cfg), self.ed_excl.text(), self.ed_pins.text(),
                       tuple((key, opts.get(key)) for key in
-                            ('optical', 'flop', 'slow', 'track', 'split', 'max_speed')))
+                            ('optical', 'flop', 'slow', 'track', 'split', 'max_speed', 'rotation')))
             return tc_preflight_cache_key(
                 read_analysis_signature(edit), (plate_key, read_analysis_signature(plate)),
                 node_fps(plate, plate.firstFrame()), content_roi, tc_sig,
@@ -24112,6 +27080,24 @@ def _mk_window_classes(QtWidgets, QtCore, QtGui):
                     c.toggled.connect(lambda value, key=key: _ui_set(key, bool(value)))
                 self.checks[key] = c
                 al.addWidget(c, i // 2, i % 2)
+            # Rotation (Beta): off / auto / on, for single shots that use the plate turned
+            rot_row = QtWidgets.QHBoxLayout()
+            rot_row.setSpacing(8)
+            lb_rot = QtWidgets.QLabel('회전')
+            lb_rot.setObjectName('field')
+            lb_rot.setToolTip(ROTATION_TIP)
+            self.cb_rotation = QtWidgets.QComboBox()
+            for key, label in rotation_mode_items():
+                self.cb_rotation.addItem(label, key)
+            self.cb_rotation.setCurrentIndex(max(0, self.cb_rotation.findData(rotation_saved_mode())))
+            self.cb_rotation.setToolTip(ROTATION_TIP)
+            self.cb_rotation.setFocusPolicy(Qt.TabFocus)
+            self.cb_rotation.installEventFilter(self._focus_tip)
+            self.cb_rotation.currentIndexChanged.connect(self._rotation_changed)
+            rot_row.addWidget(lb_rot)
+            rot_row.addWidget(self.cb_rotation)
+            rot_row.addStretch(1)
+            al.addLayout(rot_row, (len(_OPTS) + 1) // 2, 0)
             self.b_tips = QtWidgets.QCheckBox('툴팁 표시')  # tooltips on / off; its own detail stays available
             self.b_tips.setAccessibleName('툴팁 표시')
             self.b_tips.toggled.connect(lambda on: self._apply_tips(on))
@@ -24141,7 +27127,7 @@ def _mk_window_classes(QtWidgets, QtCore, QtGui):
             self.cb_qc_tc_group.toggled.connect(lambda value: _ui_set('qc_plate_tc_group', bool(value)))
             speed_row.addWidget(self.cb_qc_tc_group)
             self.cb_qc_tc_group.setVisible(False)
-            adv_row = (len(_OPTS) + 1) // 2
+            adv_row = (len(_OPTS) + 1) // 2 + 1
             al.addLayout(speed_row, adv_row, 0, 1, 2)
             # output mode (default TimeWarp). Unavailable modes are disabled + the reason in hover / focus detail
             orow = QtWidgets.QHBoxLayout()
@@ -24785,6 +27771,11 @@ def _mk_window_classes(QtWidgets, QtCore, QtGui):
                 with quiet:
                     ensure_preview(edit, ef, el, self.log)
                     imgs, ok = load_preview(edit, list(range(ef, el + 1)), self.log)
+                    failed = np.flatnonzero(~ok)
+                    if len(failed):
+                        # Failed reads invalidate only their cache files. Repair once per load.
+                        ensure_preview(edit, ef, el, self.log)
+                        imgs[failed], ok[failed] = load_preview(edit, (failed + ef).tolist(), self.log)
                     self._prev = []
                     for index, im in enumerate(imgs):
                         _watch_tick(index, len(imgs), 'load')
@@ -24818,8 +27809,13 @@ def _mk_window_classes(QtWidgets, QtCore, QtGui):
             self.lb_range.setText('/ %d–%d' % (ef, el))
             self._paint_strip()
             self._show_frame(ef)
-            self.lb_stat.setText(_singular(_t('타임라인 %d프레임', 'Timeline · %d frames') % (el - ef + 1)))
-            self._set_state('idle')
+            if np.all(ok):
+                self.lb_stat.setText(_singular(_t('타임라인 %d프레임', 'Timeline · %d frames') % (el - ef + 1)))
+                self._set_state('idle')
+            else:
+                self.lb_stat.setText(_singular(_t('미리보기 %d프레임을 불러오지 못했습니다. 원본을 확인한 뒤 다시 불러오세요.',
+                                                 'Could not load %d frames. Check the source and reload.') % int((~ok).sum())))
+                self._set_state('warn')
             self.timeline.setFocus()
 
         def _grow(self, delta, base=None):
@@ -25701,6 +28697,10 @@ def _mk_window_classes(QtWidgets, QtCore, QtGui):
             lb.setToolTip(TC_MODE_TIP if ui_language() != 'en' else _UI_TEXT_EN.get(TC_MODE_TIP, TC_MODE_TIP))
             lb.setVisible(on)
 
+        def _rotation_changed(self, *_):
+            _ui_set('rotation', rotation_mode(self.cb_rotation.currentData()))
+            self._update_adv_label()
+
         def _update_adv_label(self, *_):
             on = sum(1 for c in self.checks.values() if c.isChecked())
             n = len(self.checks)
@@ -25718,6 +28718,9 @@ def _mk_window_classes(QtWidgets, QtCore, QtGui):
             max_speed = self.sp_max_speed.value() if hasattr(self, 'sp_max_speed') else 16
             if max_speed != 16:
                 parts.append(_t('최대 %d×', 'max %d×') % max_speed)
+            cb_rot = getattr(self, 'cb_rotation', None)
+            if cb_rot is not None and rotation_mode(cb_rot.currentData()) != 'off':
+                parts.append(_t('회전 %s', 'rotation %s') % cb_rot.currentText())
             if key != 'timewarp':
                 parts.append(_t('출력 %s', 'output %s') % olab_ui)
             curve = getattr(self, 'cb_lookup', None)
@@ -26040,6 +29043,7 @@ def _mk_window_classes(QtWidgets, QtCore, QtGui):
 
         def _opts(self):
             o = dict((k, c.isChecked()) for k, c in self.checks.items())
+            o['rotation'] = rotation_mode(self.cb_rotation.currentData())
             o['tc'] = self.cb_tc.isChecked()
             o['tc_mode'] = tc_mode_value(self.cb_tc_mode.currentData()) if o['tc'] else TC_MODE_PRIORITY
             o['qc_plate_tc_group'] = self.cb_qc_tc_group.isChecked()
@@ -26394,6 +29398,7 @@ def _mk_window_classes(QtWidgets, QtCore, QtGui):
                                  (_t('  ·  분절컷 의심 %d', '  ·  Possible cuts %d') % len(cuts) if cuts else '') +
                                  near_hold_status_line([s for _, sp, _ in nh_all for s in sp]) +
                                  interp_slow_status_line([r['res'] for r in out['results']]) +
+                                 rotation_status_line([r['res'] for r in out['results']]) +
                                  rv_status)
             msgs = []
             rv_msg = self._review_problem(out.get('review'))
